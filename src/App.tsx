@@ -2253,6 +2253,7 @@ export default function App() {
                       project={isolatedCurrentProject}
                       article={selectedArticle}
                       onUpdateArticle={handleUpdateArticle}
+                      onUpdateArticles={handleUpdateArticles}
                       articles={isolatedCurrentProject.articles}
                       onSelectArticle={setSelectedArticleId}
                       autoSaveStatus={autoSaveStatus}
@@ -2751,6 +2752,7 @@ export default function App() {
                   project={isolatedCurrentProject}
                   article={selectedArticle}
                   onUpdateArticle={handleUpdateArticle}
+                  onUpdateArticles={handleUpdateArticles}
                   articles={isolatedCurrentProject.articles}
                   onSelectArticle={setSelectedArticleId}
                   autoSaveStatus={autoSaveStatus}

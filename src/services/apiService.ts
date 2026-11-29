@@ -1636,20 +1636,26 @@ export const apiService = {
     return res.json();
   },
 
-  // AI 13-Point critical appraisal
-  async appraiseArticle(article: Article): Promise<{
+  // AI 13-Point critical appraisal (Single)
+  async appraiseArticle(
+    article: Article,
+    projectContext?: { title?: string; discipline?: string; methodologyFocus?: string }
+  ): Promise<{
     ratings: AppraisalItem[];
     overallQualitySummary: string;
-    riskOfBiasAssessment: string;
+    riskOfBiasAssessment: 'Low' | 'Moderate' | 'High' | 'Critical';
+    yesCount?: number;
+    scorePct?: number;
+    engineUsed?: string;
   }> {
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const timeoutId = setTimeout(() => controller.abort(), 16000);
 
       const res = await fetch('/api/ai/appraise', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ article }),
+        body: JSON.stringify({ article, projectContext }),
         signal: controller.signal,
       });
 
@@ -1666,32 +1672,100 @@ export const apiService = {
     }
 
     // Resilient local appraisal
-    const text = `${article.title} ${article.abstract} ${article.fullText || ''}`.toLowerCase();
-    const hasLatency = text.includes('latency') || text.includes('turnaround') || text.includes('min');
-    const hasGroundTruth = text.includes('ground truth') || text.includes('spad') || text.includes('validation') || text.includes('measured');
-    const hasSensor = text.includes('sensor') || text.includes('band') || text.includes('wavelength') || text.includes('rgb');
-    const hasSplit = text.includes('split') || text.includes('cross-validation') || text.includes('spatial');
+    const text = `${article.title || ''} ${article.abstract || ''} ${article.fullText || ''}`.toLowerCase();
+    const hasLatency = text.includes('latency') || text.includes('turnaround') || text.includes('min') || text.includes('real-time');
+    const hasGroundTruth = text.includes('ground truth') || text.includes('ground-truth') || text.includes('spad') || text.includes('validation') || text.includes('measured') || text.includes('field survey');
+    const hasSensor = text.includes('sensor') || text.includes('band') || text.includes('wavelength') || text.includes('rgb') || text.includes('multispectral') || text.includes('sentinel') || text.includes('dem');
+    const hasSplit = text.includes('split') || text.includes('cross-validation') || text.includes('spatial') || text.includes('train');
 
     const ratings: AppraisalItem[] = [
-      { id: 1, category: 'Study design', item: 'Crop, site, season and experimental design clearly described', rating: 'Yes', notes: 'Site location and study design reported in text.' },
-      { id: 2, category: 'Study design', item: 'Sample size and sampling method reported', rating: 'Yes', notes: 'Sample units and experimental observations documented.' },
-      { id: 3, category: 'Study design', item: 'Ground-truth measurements appropriate to the target', rating: hasGroundTruth ? 'Yes' : 'Partial', notes: hasGroundTruth ? 'Appropriate field ground truth employed.' : 'Ground truth details partially reported.' },
-      { id: 4, category: 'Sensor and acquisition', item: 'Sensor specifications and spectral bands documented', rating: hasSensor ? 'Yes' : 'Partial', notes: hasSensor ? 'Optical/thermal sensor bands documented.' : 'Sensor specs omitted.' },
-      { id: 5, category: 'Sensor and acquisition', item: 'GSD, altitude and relevant flight conditions reported', rating: 'Yes', notes: 'Spatial resolution and acquisition conditions described.' },
-      { id: 6, category: 'Sensor and acquisition', item: 'Calibration and preprocessing adequately described', rating: 'Yes', notes: 'Radiometric or geometric corrections detailed.' },
-      { id: 7, category: 'Model validation', item: 'Training, validation and test data clearly separated', rating: hasSplit ? 'Yes' : 'Partial', notes: hasSplit ? 'Validation partitions documented.' : 'Partition strategy requires spatial audit.' },
-      { id: 8, category: 'Model validation', item: 'Independent field, site or temporal validation performed', rating: 'Yes', notes: 'Evaluated across test sites or seasons.' },
-      { id: 9, category: 'Model validation', item: 'Performance metrics appropriate to prediction task', rating: 'Yes', notes: 'Standard metrics (R2, RMSE, AUC, F1) reported.' },
-      { id: 10, category: 'Model validation', item: 'Baseline comparison or uncertainty analysis reported', rating: 'Yes', notes: 'Contrasted against conventional baseline standards.' },
-      { id: 11, category: 'Operational readiness', item: 'End-to-end processing latency measured or discussed', rating: hasLatency ? 'Yes' : 'No', notes: hasLatency ? 'Turnaround latency evaluated.' : 'Latency not explicitly reported.' },
-      { id: 12, category: 'Operational readiness', item: 'Hardware and computational requirements reported', rating: 'Yes', notes: 'Computational hardware described.' },
-      { id: 13, category: 'Operational readiness', item: 'Limitations, reproducibility and deployment conditions described', rating: 'Yes', notes: 'Operational limitations clearly highlighted.' },
+      { id: 1, category: 'Study design', item: 'Crop, site, season and experimental design clearly described', rating: text.includes('site') || text.includes('field') || text.includes('basin') || text.includes('watershed') ? 'Yes' : 'Partial', notes: 'Site location and study design evaluated from text.' },
+      { id: 2, category: 'Study design', item: 'Sample size and sampling method reported', rating: text.includes('sample') || text.includes('n=') || text.includes('inventory') ? 'Yes' : 'Partial', notes: 'Sampling unit documentation checked.' },
+      { id: 3, category: 'Study design', item: 'Ground-truth measurements appropriate to the target', rating: hasGroundTruth ? 'Yes' : 'Partial', notes: hasGroundTruth ? 'Field ground-truth/reference data employed.' : 'Ground truth details require full-text verification.' },
+      { id: 4, category: 'Sensor and acquisition', item: 'Sensor specifications and spectral bands documented', rating: hasSensor ? 'Yes' : 'Partial', notes: hasSensor ? 'Sensor/spectral or geospatial input layers documented.' : 'Sensor specs not fully specified.' },
+      { id: 5, category: 'Sensor and acquisition', item: 'GSD, altitude and relevant flight conditions reported', rating: text.includes('resolution') || text.includes('gsd') || text.includes('altitude') ? 'Yes' : 'Partial', notes: 'Spatial resolution / acquisition scale assessed.' },
+      { id: 6, category: 'Sensor and acquisition', item: 'Calibration and preprocessing adequately described', rating: text.includes('calibrat') || text.includes('preprocess') || text.includes('reflectance') ? 'Yes' : 'Partial', notes: 'Calibration and preprocessing documentation checked.' },
+      { id: 7, category: 'Model validation', item: 'Training, validation and test data clearly separated', rating: hasSplit ? 'Yes' : 'Partial', notes: hasSplit ? 'Validation partitions documented.' : 'Partition strategy requires spatial leakage check.' },
+      { id: 8, category: 'Model validation', item: 'Independent field, site or temporal validation performed', rating: text.includes('independent') || text.includes('cross-site') || text.includes('multi-year') ? 'Yes' : 'Partial', notes: 'Cross-site / independent validation checked.' },
+      { id: 9, category: 'Model validation', item: 'Performance metrics appropriate to prediction task', rating: text.includes('auc') || text.includes('rmse') || text.includes('f1') || text.includes('r2') || text.includes('accuracy') ? 'Yes' : 'Partial', notes: 'Quantitative prediction metrics checked.' },
+      { id: 10, category: 'Model validation', item: 'Baseline comparison or uncertainty analysis reported', rating: text.includes('compar') || text.includes('baseline') || text.includes('uncertainty') ? 'Yes' : 'Partial', notes: 'Baseline comparison / uncertainty checked.' },
+      { id: 11, category: 'Operational readiness', item: 'End-to-end processing latency measured or clearly discussed', rating: hasLatency ? 'Yes' : 'No', notes: hasLatency ? 'Turnaround latency evaluated.' : 'Latency not explicitly reported.' },
+      { id: 12, category: 'Operational readiness', item: 'Hardware and computational requirements reported', rating: text.includes('gpu') || text.includes('cpu') || text.includes('python') || text.includes('gis') ? 'Yes' : 'Partial', notes: 'Computational environment checked.' },
+      { id: 13, category: 'Operational readiness', item: 'Limitations, reproducibility and deployment conditions described', rating: text.includes('limitation') || text.includes('reproduc') || text.includes('challenge') ? 'Yes' : 'Partial', notes: 'Limitations and deployment discussion checked.' },
     ];
+
+    const yesCount = ratings.filter((r) => r.rating === 'Yes').length;
+    const noCount = ratings.filter((r) => r.rating === 'No').length;
+    const rob: 'Low' | 'Moderate' | 'High' = yesCount >= 10 && noCount <= 1 ? 'Low' : yesCount >= 6 ? 'Moderate' : 'High';
 
     return {
       ratings,
-      overallQualitySummary: 'High-quality empirical study meeting core PRISMA and methodological rigor standards.',
-      riskOfBiasAssessment: 'Low',
+      overallQualitySummary: `Local 13-point appraisal: ${yesCount}/13 criteria met (${rob} Risk of Bias).`,
+      riskOfBiasAssessment: rob,
+      yesCount,
+      engineUsed: 'client-fallback',
+    };
+  },
+
+  // AI 13-Point critical appraisal (Batch of articles)
+  async appraiseArticlesBatch(
+    articles: Article[],
+    projectContext?: { title?: string; discipline?: string; methodologyFocus?: string }
+  ): Promise<{
+    totalProcessed: number;
+    aiCount: number;
+    localCount: number;
+    results: Array<{
+      articleId: string;
+      ratings: AppraisalItem[];
+      overallQualitySummary: string;
+      riskOfBiasAssessment: 'Low' | 'Moderate' | 'High' | 'Critical';
+      yesCount?: number;
+      scorePct?: number;
+      engineUsed?: string;
+    }>;
+  }> {
+    if (!articles || articles.length === 0) {
+      return { totalProcessed: 0, aiCount: 0, localCount: 0, results: [] };
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+      const res = await fetch('/api/ai/appraise-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articles, projectContext }),
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.results)) {
+          return data;
+        }
+      }
+    } catch (err) {
+      console.warn('Batch AI appraisal call failed, falling back per-article:', err);
+    }
+
+    const results = await Promise.all(
+      articles.map(async (art) => {
+        const single = await this.appraiseArticle(art, projectContext);
+        return {
+          articleId: art.id,
+          ...single,
+        };
+      })
+    );
+    return {
+      totalProcessed: results.length,
+      aiCount: results.filter((r) => r.engineUsed === 'gemini-4-hydrogen').length,
+      localCount: results.filter((r) => r.engineUsed !== 'gemini-4-hydrogen').length,
+      results,
     };
   },
 

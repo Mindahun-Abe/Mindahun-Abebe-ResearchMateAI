@@ -330,6 +330,11 @@ export function mergeArticleRecordsPreservingData(primary: Article, secondary: A
     appraisalScore:
       primary.appraisalScore !== undefined ? primary.appraisalScore : secondary.appraisalScore,
     appraisalWorksheet: mergedAppraisal,
+    riskOfBiasAssessment: primary.riskOfBiasAssessment || secondary.riskOfBiasAssessment,
+    appraisalInspected: Boolean(primary.appraisalInspected || secondary.appraisalInspected),
+    appraisalEngine: primary.appraisalEngine || secondary.appraisalEngine,
+    appraisalSummary: primary.appraisalSummary || secondary.appraisalSummary,
+    appraisedAt: primary.appraisedAt || secondary.appraisedAt,
     evidenceCitations: Array.from(citationMap.values()),
     extractedData: countNonEmptyValues(mergedExtracted) > 0 ? mergedExtracted : undefined,
     reviewIterations: mergedIterations,

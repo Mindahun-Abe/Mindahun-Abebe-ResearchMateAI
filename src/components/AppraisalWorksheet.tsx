@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   AppraisalItem,
   AppraisalRating,
@@ -18,6 +18,14 @@ import {
   FileDown,
   FileText,
   FileSpreadsheet,
+  Search,
+  Play,
+  StopCircle,
+  Eye,
+  ChevronLeft,
+  ChevronRight,
+  ShieldCheck,
+  Layers,
 } from 'lucide-react';
 import { apiService } from '../services/apiService';
 import { AutoSaveStatusInfo, ModuleWorkbenchControls } from './ModuleWorkbenchControls';
@@ -26,6 +34,7 @@ interface AppraisalWorksheetProps {
   project?: ReviewProject;
   article: Article;
   onUpdateArticle: (updated: Article) => void;
+  onUpdateArticles?: (updatedArticles: Article[]) => void;
   articles: Article[];
   onSelectArticle: (articleId: string) => void;
   autoSaveStatus?: AutoSaveStatusInfo;
@@ -62,6 +71,12 @@ const getArticleWorksheet = (art: Article): AppraisalItem[] => {
     : defaultAppraisalTemplate;
 };
 
+const isArticleAppraised = (art: Article): boolean => {
+  if (art.appraisalScore !== undefined) return true;
+  if (art.appraisalWorksheet && art.appraisalWorksheet.some((i) => i.rating !== 'Unclear')) return true;
+  return false;
+};
+
 const computeAppraisalSummary = (art: Article) => {
   const items = getArticleWorksheet(art);
   const yesCount = items.filter((i) => i.rating === 'Yes').length;
@@ -91,10 +106,33 @@ const computeAppraisalSummary = (art: Article) => {
   };
 };
 
+const upsertAiAppraisalNote = (existingNotes: string | undefined, summary: string): string => {
+  const cleanSummary = summary.trim();
+  const baseLines = (existingNotes || '')
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('AI Appraisal:'));
+  return [...baseLines, `AI Appraisal: ${cleanSummary}`].filter(Boolean).join('\n');
+};
+
+const computeRiskOfBiasFromItems = (
+  items: AppraisalItem[]
+): 'Low' | 'Moderate' | 'High' | 'Critical' => {
+  const yesCount = items.filter((i) => i.rating === 'Yes').length;
+  const noCount = items.filter((i) => i.rating === 'No').length;
+  if (yesCount >= 10 && noCount <= 1) return 'Low';
+  if (yesCount >= 6 && noCount <= 3) return 'Moderate';
+  if (noCount >= 6) return 'Critical';
+  return 'High';
+};
+
+type CohortFilter = 'all' | 'included' | 'excluded' | 'uncertain' | 'unappraised';
+type InspectionFilter = 'all_appraised' | 'pending_inspect' | 'inspected' | 'high_mod_risk' | 'low_risk';
+
 export const AppraisalWorksheet: React.FC<AppraisalWorksheetProps> = ({
   project,
   article,
   onUpdateArticle,
+  onUpdateArticles,
   articles,
   onSelectArticle,
   autoSaveStatus,
@@ -110,10 +148,114 @@ export const AppraisalWorksheet: React.FC<AppraisalWorksheetProps> = ({
   const [exportScope, setExportScope] = useState<'included' | 'all'>('included');
   const [exportStatus, setExportStatus] = useState<string>('');
 
+  // Multi-article selection, batch AI appraisal, and manual inspection state
+  const [cohortFilter, setCohortFilter] = useState<CohortFilter>('included');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchSubTab, setBatchSubTab] = useState<'select' | 'inspect'>('select');
+  const [inspectionFilter, setInspectionFilter] = useState<InspectionFilter>('all_appraised');
+  const [batchProgress, setBatchProgress] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    aiCount: number;
+    localCount: number;
+    currentLabel: string;
+    lastCompletedIds: string[];
+  }>({
+    running: false,
+    done: 0,
+    total: 0,
+    aiCount: 0,
+    localCount: 0,
+    currentLabel: '',
+    lastCompletedIds: [],
+  });
+  const [batchStatusMsg, setBatchStatusMsg] = useState('');
+
+  const cancelBatchRef = useRef(false);
+  const latestArticlesRef = useRef<Article[]>(articles);
+  latestArticlesRef.current = articles;
+  const worksheetSectionRef = useRef<HTMLDivElement | null>(null);
+
   const includedArticles = useMemo(
     () => articles.filter((a) => !a.isDuplicate && a.decision === 'include'),
     [articles]
   );
+
+  const excludedArticles = useMemo(
+    () => articles.filter((a) => !a.isDuplicate && a.decision === 'exclude'),
+    [articles]
+  );
+
+  const uncertainArticles = useMemo(
+    () =>
+      articles.filter(
+        (a) => !a.isDuplicate && (a.decision === 'uncertain' || a.decision === 'unscreened')
+      ),
+    [articles]
+  );
+
+  const unappraisedArticles = useMemo(
+    () => articles.filter((a) => !isArticleAppraised(a)),
+    [articles]
+  );
+
+  const appraisedArticles = useMemo(
+    () => articles.filter((a) => isArticleAppraised(a)),
+    [articles]
+  );
+
+  // Clean selection if articles list shrinks/changes project
+  useEffect(() => {
+    const validIds = new Set(articles.map((a) => a.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [articles]);
+
+  const filteredCohortArticles = useMemo(() => {
+    let base: Article[];
+    if (cohortFilter === 'included') base = includedArticles;
+    else if (cohortFilter === 'excluded') base = excludedArticles;
+    else if (cohortFilter === 'uncertain') base = uncertainArticles;
+    else if (cohortFilter === 'unappraised') base = unappraisedArticles;
+    else base = articles;
+
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((a) => {
+      const hay = `${a.title || ''} ${(a.authors || []).join(' ')} ${a.year || ''} ${a.journal || ''} ${a.doi || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [cohortFilter, includedArticles, excludedArticles, uncertainArticles, unappraisedArticles, articles, searchQuery]);
+
+  const inspectionCohortArticles = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return appraisedArticles.filter((a) => {
+      const summary = computeAppraisalSummary(a);
+      if (inspectionFilter === 'pending_inspect' && a.appraisalInspected) return false;
+      if (inspectionFilter === 'inspected' && !a.appraisalInspected) return false;
+      if (
+        inspectionFilter === 'high_mod_risk' &&
+        summary.riskOfBias !== 'High' &&
+        summary.riskOfBias !== 'Moderate' &&
+        summary.riskOfBias !== 'Critical'
+      ) {
+        return false;
+      }
+      if (inspectionFilter === 'low_risk' && summary.riskOfBias !== 'Low') return false;
+      if (!q) return true;
+      const hay = `${a.title || ''} ${(a.authors || []).join(' ')} ${a.year || ''} ${a.journal || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [appraisedArticles, inspectionFilter, searchQuery]);
 
   const exportArticles = useMemo(() => {
     if (exportScope === 'included' && includedArticles.length > 0) {
@@ -128,6 +270,10 @@ export const AppraisalWorksheet: React.FC<AppraisalWorksheetProps> = ({
   // Count rated items (anything other than 'Unclear' or rated)
   const ratedCount = worksheet.filter((item) => item.rating !== 'Unclear').length;
   const yesCount = worksheet.filter((item) => item.rating === 'Yes').length;
+  const activeSummary = computeAppraisalSummary(article);
+
+  const navigationList = inspectionCohortArticles.length > 0 ? inspectionCohortArticles : articles;
+  const activeIndexInNav = navigationList.findIndex((a) => a.id === article.id);
 
   const handleRatingChange = (id: number, rating: AppraisalRating) => {
     const updated = worksheet.map((item) => (item.id === id ? { ...item, rating } : item));
@@ -137,6 +283,8 @@ export const AppraisalWorksheet: React.FC<AppraisalWorksheetProps> = ({
       ...article,
       appraisalWorksheet: updated,
       appraisalScore: newYesCount,
+      riskOfBiasAssessment: computeRiskOfBiasFromItems(updated),
+      appraisedAt: new Date().toISOString(),
     });
   };
 
@@ -148,12 +296,38 @@ export const AppraisalWorksheet: React.FC<AppraisalWorksheetProps> = ({
     });
   };
 
+  const handleRiskOfBiasOverride = (rob: 'Low' | 'Moderate' | 'High' | 'Critical') => {
+    onUpdateArticle({
+      ...article,
+      riskOfBiasAssessment: rob,
+    });
+  };
+
+  const handleToggleInspected = (targetArt: Article, nextState?: boolean) => {
+    const inspectedVal = nextState !== undefined ? nextState : !targetArt.appraisalInspected;
+    onUpdateArticle({
+      ...targetArt,
+      appraisalInspected: inspectedVal,
+      appraisedAt: targetArt.appraisedAt || new Date().toISOString(),
+    });
+  };
+
+  const handleInspectArticle = (targetId: string) => {
+    onSelectArticle(targetId);
+    setTimeout(() => {
+      worksheetSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
   const handleReset = () => {
     const reset = defaultAppraisalTemplate.map((item) => ({ ...item, rating: 'Unclear' as const, notes: '' }));
     onUpdateArticle({
       ...article,
       appraisalWorksheet: reset,
       appraisalScore: 0,
+      riskOfBiasAssessment: undefined,
+      appraisalInspected: false,
+      appraisalSummary: undefined,
     });
   };
 
@@ -162,7 +336,7 @@ export const AppraisalWorksheet: React.FC<AppraisalWorksheetProps> = ({
 ==================================================
 Study: "${article.title}" (${article.year})
 DOI: ${article.doi || 'N/A'}
-Overall Quality: ${yesCount}/13 Criteria Met (${ratedCount}/13 Rated)
+Overall Quality: ${yesCount}/13 Criteria Met (${ratedCount}/13 Rated) | Risk of Bias: ${activeSummary.riskOfBias}
 
 ${worksheet
   .map(
@@ -178,39 +352,214 @@ Evidence Note: ${item.notes || 'None recorded'}`
     setTimeout(() => setCopied(false), 2500);
   };
 
+  const applyAppraisalResultToArticle = (
+    art: Article,
+    res: {
+      ratings: any[];
+      overallQualitySummary: string;
+      riskOfBiasAssessment?: string;
+      engineUsed?: string;
+    }
+  ): Article => {
+    const baseTemplate = getArticleWorksheet(art);
+    const updated = baseTemplate.map((item) => {
+      const aiItem = (res.ratings || []).find((r: any) => Number(r.id) === item.id) as any;
+      if (aiItem) {
+        return {
+          ...item,
+          rating: aiItem.rating,
+          notes: aiItem.evidence || aiItem.notes || item.notes || '',
+        };
+      }
+      return item;
+    });
+
+    const newYes = updated.filter((i) => i.rating === 'Yes').length;
+    const rawRob = String(res.riskOfBiasAssessment || '').trim();
+    const validRob =
+      rawRob === 'Low' || rawRob === 'Moderate' || rawRob === 'High' || rawRob === 'Critical'
+        ? rawRob
+        : computeRiskOfBiasFromItems(updated);
+
+    return {
+      ...art,
+      appraisalWorksheet: updated,
+      appraisalScore: newYes,
+      riskOfBiasAssessment: validRob,
+      appraisalInspected: false,
+      appraisalEngine: res.engineUsed || 'ai-auto',
+      appraisalSummary: res.overallQualitySummary,
+      appraisedAt: new Date().toISOString(),
+      reviewerNotes: upsertAiAppraisalNote(art.reviewerNotes, res.overallQualitySummary),
+    };
+  };
+
   const handleAiAppraise = async () => {
     setIsAiAppraising(true);
     setAiError('');
     try {
-      const res = await apiService.appraiseArticle(article);
+      const res = await apiService.appraiseArticle(article, {
+        title: project?.title,
+        discipline: project?.discipline,
+        methodologyFocus: project?.methodologyFocus,
+      });
       if (res.ratings && res.ratings.length > 0) {
-        // Merge with existing template
-        const updated = worksheet.map((item) => {
-          const aiItem = (res.ratings || []).find((r: any) => r.id === item.id) as any;
-          if (aiItem) {
-            return {
-              ...item,
-              rating: aiItem.rating,
-              notes: aiItem.evidence || aiItem.notes || item.notes,
-            };
-          }
-          return item;
-        });
-
-        const newYes = updated.filter((i) => i.rating === 'Yes').length;
-        onUpdateArticle({
-          ...article,
-          appraisalWorksheet: updated,
-          appraisalScore: newYes,
-          reviewerNotes: article.reviewerNotes
-            ? `${article.reviewerNotes}\nAI Appraisal: ${res.overallQualitySummary}`
-            : `AI Appraisal: ${res.overallQualitySummary}`,
-        });
+        onUpdateArticle(applyAppraisalResultToArticle(article, res));
       }
     } catch (err: any) {
       setAiError(err.message || 'AI Appraisal analysis failed.');
     } finally {
       setIsAiAppraising(false);
+    }
+  };
+
+  const handleSelectPreset = (mode: 'included' | 'excluded' | 'all' | 'unappraised' | 'clear') => {
+    if (mode === 'clear') {
+      setSelectedIds(new Set());
+      return;
+    }
+    if (mode === 'included') {
+      setCohortFilter('included');
+      setSelectedIds(new Set(includedArticles.map((a) => a.id)));
+      return;
+    }
+    if (mode === 'excluded') {
+      setCohortFilter('excluded');
+      setSelectedIds(new Set(excludedArticles.map((a) => a.id)));
+      return;
+    }
+    if (mode === 'unappraised') {
+      setCohortFilter('unappraised');
+      setSelectedIds(new Set(unappraisedArticles.map((a) => a.id)));
+      return;
+    }
+    setCohortFilter('all');
+    setSelectedIds(new Set(articles.map((a) => a.id)));
+  };
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allShownSelected =
+    filteredCohortArticles.length > 0 &&
+    filteredCohortArticles.every((a) => selectedIds.has(a.id));
+
+  const toggleSelectAllShown = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allShownSelected) {
+        filteredCohortArticles.forEach((a) => next.delete(a.id));
+      } else {
+        filteredCohortArticles.forEach((a) => next.add(a.id));
+      }
+      return next;
+    });
+  };
+
+  const handleRunBatchAiAppraisal = async (overrideTargets?: Article[]) => {
+    const targetList =
+      overrideTargets && overrideTargets.length > 0
+        ? overrideTargets
+        : articles.filter((a) => selectedIds.has(a.id));
+    if (targetList.length === 0) return;
+
+    cancelBatchRef.current = false;
+    setAiError('');
+    setBatchStatusMsg('');
+    const completedIds: string[] = [];
+    let aiTotal = 0;
+    let localTotal = 0;
+
+    setBatchProgress({
+      running: true,
+      done: 0,
+      total: targetList.length,
+      aiCount: 0,
+      localCount: 0,
+      currentLabel: targetList[0]?.title || '',
+      lastCompletedIds: [],
+    });
+
+    const CHUNK_SIZE = 5;
+    try {
+      for (let i = 0; i < targetList.length; i += CHUNK_SIZE) {
+        if (cancelBatchRef.current) break;
+        const chunk = targetList.slice(i, i + CHUNK_SIZE);
+        setBatchProgress((prev) => ({
+          ...prev,
+          currentLabel:
+            chunk.length === 1
+              ? chunk[0].title
+              : `${chunk[0].title.slice(0, 55)}... (+${chunk.length - 1} more)`,
+        }));
+
+        const res = await apiService.appraiseArticlesBatch(chunk, {
+          title: project?.title,
+          discipline: project?.discipline,
+          methodologyFocus: project?.methodologyFocus,
+        });
+
+        const byId = new Map<string, any>();
+        for (const r of res.results || []) {
+          if (r?.articleId) byId.set(r.articleId, r);
+        }
+
+        aiTotal += res.aiCount || 0;
+        localTotal += res.localCount || 0;
+
+        // Atomically merge chunk updates against latestArticlesRef so nothing gets lost
+        const currentSnapshot = latestArticlesRef.current;
+        const updatedAll = currentSnapshot.map((art) => {
+          const itemRes = byId.get(art.id);
+          if (!itemRes) return art;
+          completedIds.push(art.id);
+          return applyAppraisalResultToArticle(art, itemRes);
+        });
+        latestArticlesRef.current = updatedAll;
+
+        if (onUpdateArticles) {
+          onUpdateArticles(updatedAll);
+        } else {
+          for (const art of updatedAll) {
+            if (byId.has(art.id)) {
+              onUpdateArticle(art);
+            }
+          }
+        }
+
+        const doneCount = Math.min(targetList.length, i + chunk.length);
+        setBatchProgress({
+          running: !cancelBatchRef.current && doneCount < targetList.length,
+          done: doneCount,
+          total: targetList.length,
+          aiCount: aiTotal,
+          localCount: localTotal,
+          currentLabel: chunk[chunk.length - 1]?.title || '',
+          lastCompletedIds: [...completedIds],
+        });
+      }
+
+      const stoppedEarly = cancelBatchRef.current;
+      setBatchProgress((prev) => ({ ...prev, running: false }));
+      setBatchStatusMsg(
+        stoppedEarly
+          ? `Stopped batch appraisal after ${completedIds.length} of ${targetList.length} articles (completed results saved). Inspect outputs below.`
+          : `Completed AI auto-appraisal for ${completedIds.length} article(s) (${aiTotal} via Gemini AI, ${localTotal} via structured fallback). Review and manually inspect the outputs below.`
+      );
+      if (completedIds.length > 0) {
+        setBatchSubTab('inspect');
+        setInspectionFilter('all_appraised');
+        onSelectArticle(completedIds[0]);
+      }
+    } catch (err: any) {
+      setBatchProgress((prev) => ({ ...prev, running: false }));
+      setAiError(err?.message || 'Batch AI appraisal encountered an error.');
     }
   };
 
@@ -760,34 +1109,639 @@ Evidence Note: ${item.notes || 'None recorded'}`
           </div>
         )}
 
-        {/* Article Selector Dropdown */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs bg-slate-950 p-3 rounded-xl border border-slate-800">
-          <div className="flex items-center gap-2 flex-1 min-w-[280px]">
-            <span className="text-slate-400 font-medium">Currently Appraising:</span>
-            <select
-              value={article.id}
-              onChange={(e) => onSelectArticle(e.target.value)}
-              className="bg-slate-900 border border-slate-700 text-white rounded-lg px-2.5 py-1 text-xs font-semibold flex-1 focus:outline-none"
-            >
-              {articles.map((art) => (
-                <option key={art.id} value={art.id}>
-                  {art.title.slice(0, 75)}... ({art.year}) - [{art.decision.toUpperCase()}]
-                </option>
-              ))}
-            </select>
-          </div>
+        {/* Multi-Article Batch Selection, AI Auto-Appraisal & Output Inspection Hub */}
+        <div className="mt-4 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Layers className="w-4 h-4 text-teal-400" />
+                <h3 className="text-xs sm:text-sm font-bold text-white">
+                  Batch Article Selection, AI Auto-Appraisal &amp; Output Inspection
+                </h3>
+                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
+                  {appraisedArticles.length}/{articles.length} Appraised
+                </span>
+                <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono text-[10px]">
+                  {appraisedArticles.filter((a) => a.appraisalInspected).length} Manually Inspected
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Step 1: Select multiple articles (Included, Excluded, Unappraised, or All Library) · Step 2: Run AI Auto-Appraisal · Step 3: Manually inspect and refine outputs below.
+              </p>
+            </div>
 
-          <div className="flex items-center gap-3">
-            <span className="text-slate-400">
-              Positive Compliance: <strong className="text-emerald-400">{yesCount} Yes</strong>
-            </span>
-            <div className="w-32 bg-slate-800 h-2 rounded-full overflow-hidden">
-              <div
-                className="bg-emerald-500 h-full transition-all duration-300"
-                style={{ width: `${(ratedCount / 13) * 100}%` }}
-              />
+            <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-lg border border-slate-800 self-start">
+              <button
+                type="button"
+                onClick={() => setBatchSubTab('select')}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer ${
+                  batchSubTab === 'select'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                1–2. Select &amp; Batch Appraise ({selectedIds.size})
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchSubTab('inspect')}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                  batchSubTab === 'inspect'
+                    ? 'bg-teal-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>3. Inspect Outputs ({appraisedArticles.length})</span>
+              </button>
             </div>
           </div>
+
+          {/* Live Batch Progress & Status */}
+          {batchProgress.running && (
+            <div className="p-3 rounded-xl bg-teal-950/40 border border-teal-700/50 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-teal-200 font-semibold">
+                  <Sparkles className="w-4 h-4 text-teal-400 animate-pulse" />
+                  <span>
+                    AI Auto-Appraising {batchProgress.done} of {batchProgress.total} studies...
+                  </span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-[11px] text-teal-300">
+                    {Math.round((batchProgress.done / Math.max(1, batchProgress.total)) * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelBatchRef.current = true;
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-rose-900/70 hover:bg-rose-800 text-rose-100 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <StopCircle className="w-3.5 h-3.5" />
+                    <span>Stop</span>
+                  </button>
+                </div>
+              </div>
+              <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                <div
+                  className="bg-gradient-to-r from-teal-500 to-emerald-400 h-full transition-all duration-300"
+                  style={{
+                    width: `${Math.round((batchProgress.done / Math.max(1, batchProgress.total)) * 100)}%`,
+                  }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-400 truncate">
+                Processing: {batchProgress.currentLabel}
+              </p>
+            </div>
+          )}
+
+          {batchStatusMsg && !batchProgress.running && (
+            <div className="px-3 py-2 rounded-lg bg-emerald-950/45 border border-emerald-700/60 text-emerald-200 text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{batchStatusMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchStatusMsg('')}
+                className="text-[11px] text-emerald-300 hover:text-white cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {batchSubTab === 'select' ? (
+            <div className="space-y-3">
+              {/* Cohort Filter Tabs & Quick Multi-Select Presets */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {(
+                    [
+                      { key: 'included', label: `Included (${includedArticles.length})` },
+                      { key: 'excluded', label: `Excluded (${excludedArticles.length})` },
+                      { key: 'uncertain', label: `Uncertain / Unscreened (${uncertainArticles.length})` },
+                      { key: 'unappraised', label: `Unappraised (${unappraisedArticles.length})` },
+                      { key: 'all', label: `All Library (${articles.length})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setCohortFilter(tab.key)}
+                      className={`px-2.5 py-1 rounded-lg font-semibold border transition cursor-pointer ${
+                        cohortFilter === tab.key
+                          ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative min-w-[210px] flex-1 max-w-xs">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filter title, author, year..."
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              {/* Bulk Preset Selection & Run Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/70 p-2.5 rounded-lg border border-slate-800/80 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-400 font-medium mr-1">Quick Select:</span>
+                  <button
+                    type="button"
+                    disabled={includedArticles.length === 0 || batchProgress.running}
+                    onClick={() => handleSelectPreset('included')}
+                    className="px-2 py-1 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/50 text-emerald-300 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    + Included ({includedArticles.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={excludedArticles.length === 0 || batchProgress.running}
+                    onClick={() => handleSelectPreset('excluded')}
+                    className="px-2 py-1 rounded bg-rose-950/50 hover:bg-rose-900/60 border border-rose-700/50 text-rose-300 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    + Excluded ({excludedArticles.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={articles.length === 0 || batchProgress.running}
+                    onClick={() => handleSelectPreset('all')}
+                    className="px-2 py-1 rounded bg-indigo-950/60 hover:bg-indigo-900/70 border border-indigo-700/50 text-indigo-300 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    + All Library ({articles.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={unappraisedArticles.length === 0 || batchProgress.running}
+                    onClick={() => handleSelectPreset('unappraised')}
+                    className="px-2 py-1 rounded bg-amber-950/50 hover:bg-amber-900/60 border border-amber-700/50 text-amber-300 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    + Unappraised ({unappraisedArticles.length})
+                  </button>
+                  {selectedIds.size > 0 && (
+                    <button
+                      type="button"
+                      disabled={batchProgress.running}
+                      onClick={() => handleSelectPreset('clear')}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                    >
+                      Clear ({selectedIds.size})
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={selectedIds.size === 0 || batchProgress.running}
+                  onClick={() => handleRunBatchAiAppraisal()}
+                  className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-teal-500 to-emerald-600 hover:from-teal-600 hover:to-emerald-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>
+                    {batchProgress.running
+                      ? `Running (${batchProgress.done}/${batchProgress.total})...`
+                      : `Run AI Auto-Appraisal (${selectedIds.size} Selected)`}
+                  </span>
+                </button>
+              </div>
+
+              {/* Multi-Select Checklist Table */}
+              <div className="border border-slate-800 rounded-lg overflow-hidden">
+                <div className="max-h-64 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-900 sticky top-0 z-10 border-b border-slate-800 text-[11px] text-slate-400">
+                      <tr>
+                        <th className="py-2 px-3 w-9">
+                          <input
+                            type="checkbox"
+                            checked={allShownSelected}
+                            onChange={toggleSelectAllShown}
+                            disabled={filteredCohortArticles.length === 0 || batchProgress.running}
+                            aria-label="Select all filtered articles"
+                            className="rounded border-slate-600 bg-slate-950 text-teal-500 focus:ring-0 cursor-pointer"
+                          />
+                        </th>
+                        <th className="py-2 px-2">Study</th>
+                        <th className="py-2 px-2 w-28">Screening</th>
+                        <th className="py-2 px-2 w-40">Appraisal Status</th>
+                        <th className="py-2 px-3 w-24 text-right">Worksheet</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {filteredCohortArticles.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-6 text-center text-slate-500 text-xs">
+                            No articles match this cohort filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredCohortArticles.map((art) => {
+                          const appraised = isArticleAppraised(art);
+                          const sum = computeAppraisalSummary(art);
+                          const isChecked = selectedIds.has(art.id);
+                          const isCurrent = art.id === article.id;
+                          return (
+                            <tr
+                              key={art.id}
+                              className={`transition ${
+                                isCurrent
+                                  ? 'bg-indigo-950/35'
+                                  : isChecked
+                                  ? 'bg-teal-950/20'
+                                  : 'hover:bg-slate-900/60'
+                              }`}
+                            >
+                              <td className="py-2 px-3 align-top">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  disabled={batchProgress.running}
+                                  onChange={() => toggleSelectOne(art.id)}
+                                  aria-label={`Select ${art.title}`}
+                                  className="rounded border-slate-600 bg-slate-950 text-teal-500 focus:ring-0 cursor-pointer mt-0.5"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <div className="font-semibold text-slate-100 line-clamp-1">
+                                  {art.title}
+                                </div>
+                                <div className="text-[11px] text-slate-400">
+                                  {(art.authors || []).slice(0, 2).join(', ') || 'Unknown'} ({art.year || 'n.d.'}) ·{' '}
+                                  <span className="text-slate-500">{art.journal || art.sourceDatabase}</span>
+                                </div>
+                              </td>
+                              <td className="py-2 px-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                    art.decision === 'include'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : art.decision === 'exclude'
+                                      ? 'bg-rose-500/20 text-rose-300'
+                                      : art.decision === 'uncertain'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-slate-800 text-slate-400'
+                                  }`}
+                                >
+                                  {art.decision}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2">
+                                {appraised ? (
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <span className="px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono text-[10px] font-bold">
+                                      {sum.yesCount}/13 ({sum.scorePct}%)
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                        sum.riskOfBias === 'Low'
+                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                          : sum.riskOfBias === 'Moderate'
+                                          ? 'bg-amber-500/15 text-amber-300'
+                                          : 'bg-rose-500/15 text-rose-300'
+                                      }`}
+                                    >
+                                      {sum.riskOfBias} RoB
+                                    </span>
+                                    {art.appraisalInspected && (
+                                      <span className="text-[10px] text-indigo-300 font-semibold">
+                                        ✓ Inspected
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-slate-500">Not appraised</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => handleInspectArticle(art.id)}
+                                  className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-[11px] font-semibold transition cursor-pointer"
+                                >
+                                  {isCurrent ? 'Active' : 'Open'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* Step 3: Manual Output Inspection Queue */
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {(
+                    [
+                      { key: 'all_appraised', label: `All Appraised (${appraisedArticles.length})` },
+                      {
+                        key: 'pending_inspect',
+                        label: `Needs Manual Check (${appraisedArticles.filter((a) => !a.appraisalInspected).length})`,
+                      },
+                      {
+                        key: 'inspected',
+                        label: `Manually Inspected (${appraisedArticles.filter((a) => a.appraisalInspected).length})`,
+                      },
+                      {
+                        key: 'high_mod_risk',
+                        label: `Moderate / High RoB (${
+                          appraisedArticles.filter((a) => {
+                            const r = computeAppraisalSummary(a).riskOfBias;
+                            return r === 'Moderate' || r === 'High' || r === 'Critical';
+                          }).length
+                        })`,
+                      },
+                      {
+                        key: 'low_risk',
+                        label: `Low RoB (${
+                          appraisedArticles.filter((a) => computeAppraisalSummary(a).riskOfBias === 'Low').length
+                        })`,
+                      },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.key}
+                      type="button"
+                      onClick={() => setInspectionFilter(f.key)}
+                      className={`px-2.5 py-1 rounded-lg font-semibold border transition cursor-pointer ${
+                        inspectionFilter === f.key
+                          ? 'bg-teal-600/25 border-teal-500 text-teal-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative min-w-[200px] flex-1 max-w-xs">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search appraised outputs..."
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-teal-500"
+                  />
+                </div>
+              </div>
+
+              <div className="border border-slate-800 rounded-lg overflow-hidden">
+                <div className="max-h-72 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-900 sticky top-0 z-10 border-b border-slate-800 text-[11px] text-slate-400">
+                      <tr>
+                        <th className="py-2 px-3">Study &amp; AI Summary</th>
+                        <th className="py-2 px-2 w-48">13-Point Profile (Q1–Q13)</th>
+                        <th className="py-2 px-2 w-24">Score / RoB</th>
+                        <th className="py-2 px-3 w-44 text-right">Manual Inspection</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {inspectionCohortArticles.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="py-6 text-center text-slate-500 text-xs">
+                            No appraised articles in this inspection filter yet. Select articles and run AI Auto-Appraisal first.
+                          </td>
+                        </tr>
+                      ) : (
+                        inspectionCohortArticles.map((art) => {
+                          const sum = computeAppraisalSummary(art);
+                          const isCurrent = art.id === article.id;
+                          return (
+                            <tr
+                              key={art.id}
+                              className={`transition ${
+                                isCurrent ? 'bg-indigo-950/35' : 'hover:bg-slate-900/60'
+                              }`}
+                            >
+                              <td className="py-2.5 px-3">
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                      art.decision === 'include'
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : art.decision === 'exclude'
+                                        ? 'bg-rose-500/20 text-rose-300'
+                                        : 'bg-amber-500/20 text-amber-300'
+                                    }`}
+                                  >
+                                    {art.decision}
+                                  </span>
+                                  <span className="font-semibold text-slate-100 line-clamp-1">
+                                    {art.title} ({art.year || 'n.d.'})
+                                  </span>
+                                </div>
+                                {art.appraisalSummary && (
+                                  <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-2">
+                                    {art.appraisalSummary}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-2">
+                                <div className="flex flex-wrap gap-0.5">
+                                  {sum.items.map((item) => (
+                                    <span
+                                      key={item.id}
+                                      title={`Q${item.id}: ${item.item} — ${item.rating}`}
+                                      className={`w-4 h-4 rounded text-[9px] font-bold flex items-center justify-center ${
+                                        item.rating === 'Yes'
+                                          ? 'bg-emerald-600/80 text-white'
+                                          : item.rating === 'Partial'
+                                          ? 'bg-amber-600/80 text-white'
+                                          : item.rating === 'No'
+                                          ? 'bg-rose-600/80 text-white'
+                                          : 'bg-slate-800 text-slate-400'
+                                      }`}
+                                    >
+                                      {item.rating[0]}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-2">
+                                <div className="font-mono font-bold text-white text-[11px]">
+                                  {sum.yesCount}/13 ({sum.scorePct}%)
+                                </div>
+                                <span
+                                  className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    sum.riskOfBias === 'Low'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : sum.riskOfBias === 'Moderate'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-rose-500/20 text-rose-300'
+                                  }`}
+                                >
+                                  {sum.riskOfBias} RoB
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleInspected(art)}
+                                    className={`px-2 py-1 rounded text-[11px] font-semibold border transition cursor-pointer inline-flex items-center gap-1 ${
+                                      art.appraisalInspected
+                                        ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                                        : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-500/50'
+                                    }`}
+                                    title="Toggle manual inspection verification"
+                                  >
+                                    <ShieldCheck className="w-3 h-3" />
+                                    <span>{art.appraisalInspected ? 'Inspected' : 'Verify'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInspectArticle(art.id)}
+                                    className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold transition cursor-pointer"
+                                  >
+                                    {isCurrent ? 'Inspecting' : 'Inspect / Edit'}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Article Selector & Manual Inspection Stepper Bar */}
+        <div
+          ref={worksheetSectionRef}
+          className="mt-4 flex flex-col gap-3 text-xs bg-slate-950 p-3.5 rounded-xl border border-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 flex-1 min-w-[280px]">
+              <span className="text-slate-400 font-medium whitespace-nowrap">Currently Appraising:</span>
+              <select
+                value={article.id}
+                onChange={(e) => onSelectArticle(e.target.value)}
+                className="bg-slate-900 border border-slate-700 text-white rounded-lg px-2.5 py-1.5 text-xs font-semibold flex-1 focus:outline-none"
+              >
+                {articles.map((art) => (
+                  <option key={art.id} value={art.id}>
+                    {art.title.slice(0, 75)}... ({art.year}) - [{art.decision.toUpperCase()}]
+                    {isArticleAppraised(art) ? ` · ${computeAppraisalSummary(art).yesCount}/13` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={activeIndexInNav <= 0}
+                onClick={() => {
+                  if (activeIndexInNav > 0) onSelectArticle(navigationList[activeIndexInNav - 1].id);
+                }}
+                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+              <span className="text-[11px] font-mono text-slate-400">
+                {activeIndexInNav >= 0 ? `${activeIndexInNav + 1}/${navigationList.length}` : `1/${articles.length}`}
+              </span>
+              <button
+                type="button"
+                disabled={activeIndexInNav < 0 || activeIndexInNav >= navigationList.length - 1}
+                onClick={() => {
+                  if (activeIndexInNav >= 0 && activeIndexInNav < navigationList.length - 1) {
+                    onSelectArticle(navigationList[activeIndexInNav + 1].id);
+                  }
+                }}
+                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleToggleInspected(article)}
+                className={`px-2.5 py-1 rounded-lg font-semibold border transition inline-flex items-center gap-1.5 cursor-pointer ${
+                  article.appraisalInspected
+                    ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-500/60 hover:text-emerald-200'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{article.appraisalInspected ? 'Manually Inspected ✓' : 'Mark Inspected'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-slate-400">
+                Positive Compliance:{' '}
+                <strong className="text-emerald-400">
+                  {yesCount}/13 Yes ({activeSummary.scorePct}%)
+                </strong>
+              </span>
+              <div className="w-28 bg-slate-800 h-2 rounded-full overflow-hidden">
+                <div
+                  className="bg-emerald-500 h-full transition-all duration-300"
+                  style={{ width: `${(ratedCount / 13) * 100}%` }}
+                />
+              </div>
+              {article.appraisalEngine && (
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] text-slate-400 font-mono">
+                  Engine: {article.appraisalEngine}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400 text-[11px]">Risk of Bias:</span>
+              {(['Low', 'Moderate', 'High', 'Critical'] as const).map((tier) => (
+                <button
+                  key={tier}
+                  type="button"
+                  onClick={() => handleRiskOfBiasOverride(tier)}
+                  className={`px-2 py-0.5 rounded text-[11px] font-bold border transition cursor-pointer ${
+                    activeSummary.riskOfBias === tier
+                      ? tier === 'Low'
+                        ? 'bg-emerald-600 text-white border-emerald-400'
+                        : tier === 'Moderate'
+                        ? 'bg-amber-600 text-white border-amber-400'
+                        : 'bg-rose-600 text-white border-rose-400'
+                      : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  {tier}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {article.appraisalSummary && (
+            <div className="text-[11px] text-slate-300 bg-slate-900/80 border border-slate-800 rounded-lg px-3 py-2">
+              <strong className="text-teal-300">AI Appraisal Summary:</strong> {article.appraisalSummary}
+            </div>
+          )}
         </div>
 
         {aiError && (

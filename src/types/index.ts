@@ -301,6 +301,10 @@ export interface Article {
   appraisalWorksheet?: AppraisalItem[];
   appraisalScore?: number; // count of Yes
   riskOfBiasAssessment?: 'Low' | 'Moderate' | 'High' | 'Critical';
+  appraisalInspected?: boolean;
+  appraisalEngine?: string;
+  appraisalSummary?: string;
+  appraisedAt?: string;
   extractedData?: ArticleExtractedData;
   includedInQuantitativeSynthesis?: boolean;
   paperCategory?: 'Original Research' | 'Review';

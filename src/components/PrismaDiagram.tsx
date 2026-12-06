@@ -46,6 +46,7 @@ import {
   applyManualScreeningDecision,
   computeAuthoritativePrismaCounts,
 } from '../utils/deterministicScreeningEngine';
+import { computePrismaFlowAndReconciliation } from '../utils/prismaReconciliation';
 
 interface PrismaDiagramProps {
   project: ReviewProject;
@@ -97,7 +98,14 @@ export const PrismaDiagram: React.FC<PrismaDiagramProps> = ({
     'all' | GeographicScaleTier
   >('all');
   const [selectedProtocolFilter, setSelectedProtocolFilter] = useState<
-    'all' | 'included' | 'excluded_archived' | 'needs_iteration' | 'has_iterations'
+    | 'all'
+    | 'included'
+    | 'excluded_archived'
+    | 'needs_iteration'
+    | 'has_iterations'
+    | 'included_with_flags'
+    | 'uncertain_deducted'
+    | 'clean_not_included'
   >('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [detailArticleId, setDetailArticleId] = useState<string | null>(null);
@@ -183,193 +191,11 @@ export const PrismaDiagram: React.FC<PrismaDiagramProps> = ({
     [project]
   );
 
-  // Compute numbers from actual project articles with Original Research vs Review, Database Provenance, and 8 PRISMA Diagnostic checks
-  const liveCounts = useMemo(() => {
-    let totalIdentified = project.articles.length;
-    const dbCounts: Record<string, number> = {};
-    const includedDbCounts: Record<string, number> = {};
-    let duplicates = 0;
-    const duplicateOverlapPairs: Record<string, number> = {};
-    let titleAbstractExcluded = 0;
-    let fullTextAssessed = 0;
-    let fullTextExcluded = 0;
-    const exclusionReasonBreakdown: Record<string, number> = {};
-    let includedCount = 0;
-
-    let identifiedOriginal = 0;
-    let identifiedReviews = 0;
-    let screenedOriginal = 0;
-    let screenedReviews = 0;
-    let includedOriginal = 0;
-    let includedReviews = 0;
-
-    const diagnosticCounts: Record<PrismaDiagnosticCode, number> = {
-      not_relevant_topic: 0,
-      not_primary_research: 0,
-      not_english: 0,
-      wrong_study_area: 0,
-      not_accessible: 0,
-      outside_publication_year: 0,
-      abstract_only: 0,
-      lack_clear_assessment: 0,
-    };
-
-    const notPrimarySubCounts: Record<NotPrimarySubType, number> = {
-      conference_abstract: 0,
-      thesis: 0,
-      review_article: 0,
-      editorial_letter: 0,
-      book_chapter: 0,
-    };
-
-    let anyFlaggedCount = 0;
-    let cleanPassCount = 0;
-
-    // PRISMA 2020 Retrieval & Accessibility tracking
-    let retrievalDownloadable = 0;
-    let retrievalNeedsInstitution = 0;
-    let retrievalInstitutionConfirmed = 0;
-    let retrievalNotAccessible = 0;
-    let retrievalAbstractOnly = 0;
-
-    const articleById = new Map(project.articles.map((a) => [a.id, a]));
-
-    for (const art of project.articles) {
-      const analysis = analysisMap.get(art.id)!;
-      const sourceDb = analysis.sourceProvenance.database || 'Other';
-      const paperType = analysis.paperType.category;
-
-      dbCounts[sourceDb] = (dbCounts[sourceDb] || 0) + 1;
-      if (paperType === 'Review') identifiedReviews++;
-      else identifiedOriginal++;
-
-      if (art.isDuplicate) {
-        duplicates++;
-        const matchedDbs =
-          Array.isArray(art.duplicateMatchedDatabases) && art.duplicateMatchedDatabases.length >= 2
-            ? [...art.duplicateMatchedDatabases].sort().join(' ↔ ')
-            : art.duplicateOfId && articleById.get(art.duplicateOfId)
-            ? [articleById.get(art.duplicateOfId)!.sourceDatabase || 'Other', sourceDb].sort().join(' ↔ ')
-            : `${sourceDb} (Duplicate)`;
-        duplicateOverlapPairs[matchedDbs] = (duplicateOverlapPairs[matchedDbs] || 0) + 1;
-      } else {
-        // Account for Stage A consolidated multi-database duplicate events without creating duplicate library rows
-        if (Array.isArray(art.databaseSourceRecords) && art.databaseSourceRecords.length > 1) {
-          for (const extraSrc of art.databaseSourceRecords.slice(1)) {
-            const extraDbName = extraSrc.databaseName || 'Other';
-            totalIdentified++;
-            duplicates++;
-            dbCounts[extraDbName] = (dbCounts[extraDbName] || 0) + 1;
-            const pairLabel = [sourceDb, extraDbName].sort().join(' ↔ ');
-            duplicateOverlapPairs[pairLabel] = (duplicateOverlapPairs[pairLabel] || 0) + 1;
-          }
-        }
-
-        if (paperType === 'Review') screenedReviews++;
-        else screenedOriginal++;
-
-        // Aggregate 8-point PRISMA screening diagnostics across non-duplicate screened articles
-        const diag = analysis.prismaDiagnostics;
-        if (diag.detectedCodes.length > 0) {
-          anyFlaggedCount++;
-          for (const code of diag.detectedCodes) {
-            diagnosticCounts[code] = (diagnosticCounts[code] || 0) + 1;
-          }
-          if (diag.notPrimarySubType) {
-            notPrimarySubCounts[diag.notPrimarySubType] =
-              (notPrimarySubCounts[diag.notPrimarySubType] || 0) + 1;
-          }
-        } else {
-          cleanPassCount++;
-        }
-
-        const isNotAccFlagged = diag.detectedCodes.includes('not_accessible');
-        const isAbsOnlyFlagged = diag.detectedCodes.includes('abstract_only');
-        const hasVerifiedDiskPdf = Boolean(
-          art.pdfStorage?.storage_status === 'stored_disk' ||
-            (art.file_path && art.pdfStorage?.storage_status !== 'missing_binary') ||
-            art.fullTextStatusDetails?.pdfAccessible ||
-            art.fullTextStatusDetails?.classification === 'pdf_attached_extraction_failed' ||
-            art.fullTextStatusDetails?.classification === 'full_text_retrieved'
-        );
-        if (art.institutionConfirmed) {
-          retrievalInstitutionConfirmed++;
-          retrievalDownloadable++;
-        } else if (hasVerifiedDiskPdf) {
-          retrievalDownloadable++;
-        } else if (art.accessStatus === 'not_accessible' || isNotAccFlagged) {
-          if (art.accessStatus === 'needs_institution_confirmation') {
-            retrievalNeedsInstitution++;
-          } else {
-            retrievalNotAccessible++;
-          }
-        } else if (art.accessStatus === 'needs_institution_confirmation') {
-          retrievalNeedsInstitution++;
-        } else if (art.accessStatus === 'abstract_only' || isAbsOnlyFlagged) {
-          retrievalAbstractOnly++;
-        } else if (
-          art.accessStatus === 'downloadable' ||
-          Boolean(art.fullText && art.fullText.trim().length > 150) ||
-          Boolean(art.pdfUrl || art.openAccessUrl)
-        ) {
-          retrievalDownloadable++;
-        } else {
-          retrievalNeedsInstitution++;
-        }
-
-        if (art.decision === 'exclude') {
-          if (art.screeningStage === 'title_abstract') {
-            titleAbstractExcluded++;
-          } else {
-            fullTextExcluded++;
-            const reason = art.decisionReason || diag.primaryExclusionSummary || 'Eligibility criteria violation';
-            exclusionReasonBreakdown[reason] = (exclusionReasonBreakdown[reason] || 0) + 1;
-          }
-        } else if (art.decision === 'include') {
-          includedCount++;
-          fullTextAssessed++;
-          includedDbCounts[sourceDb] = (includedDbCounts[sourceDb] || 0) + 1;
-          if (paperType === 'Review') includedReviews++;
-          else includedOriginal++;
-        } else {
-          fullTextAssessed++;
-        }
-      }
-    }
-
-    const uniqueScreened = Math.max(0, totalIdentified - duplicates);
-
-    return {
-      totalIdentified,
-      dbCounts,
-      includedDbCounts,
-      duplicates,
-      duplicateOverlapPairs,
-      uniqueScreened,
-      titleAbstractExcluded,
-      fullTextAssessed,
-      fullTextExcluded,
-      exclusionReasonBreakdown,
-      includedCount,
-      identifiedOriginal,
-      identifiedReviews,
-      screenedOriginal,
-      screenedReviews,
-      includedOriginal,
-      includedReviews,
-      diagnosticCounts,
-      notPrimarySubCounts,
-      anyFlaggedCount,
-      cleanPassCount,
-      retrievalCounts: {
-        downloadable: retrievalDownloadable,
-        needsInstitution: retrievalNeedsInstitution,
-        institutionConfirmed: retrievalInstitutionConfirmed,
-        notAccessible: retrievalNotAccessible,
-        abstractOnly: retrievalAbstractOnly,
-      },
-    };
-  }, [project.articles, analysisMap]);
+  // Compute authoritative PRISMA flow metrics, 8-point diagnostics, and protocol-vs-framework reconciliation
+  const liveCounts = useMemo(
+    () => computePrismaFlowAndReconciliation(project, analysisMap),
+    [project, analysisMap]
+  );
 
   const databaseAnalysisSummary = useMemo(() => {
     const entries = Object.entries(liveCounts.dbCounts)
@@ -511,6 +337,24 @@ export const PrismaDiagram: React.FC<PrismaDiagramProps> = ({
         ) {
           return false;
         }
+        if (
+          selectedProtocolFilter === 'included_with_flags' &&
+          !(art.decision === 'include' && diag.detectedCodes.length > 0)
+        ) {
+          return false;
+        }
+        if (
+          selectedProtocolFilter === 'uncertain_deducted' &&
+          art.decision !== 'uncertain'
+        ) {
+          return false;
+        }
+        if (
+          selectedProtocolFilter === 'clean_not_included' &&
+          !(diag.detectedCodes.length === 0 && art.decision !== 'include')
+        ) {
+          return false;
+        }
       }
 
       if (searchQuery.trim()) {
@@ -588,9 +432,9 @@ ${Object.entries(liveCounts.duplicateOverlapPairs)
   .join('\n') || '  - None recorded'}
 
 3. TITLE & ABSTRACT SCREENING + 8-POINT PROTOCOL DIAGNOSTICS
-Records screened: n = ${liveCounts.uniqueScreened} (Original Research: n = ${liveCounts.screenedOriginal}, Reviews: n = ${liveCounts.screenedReviews})
-Records excluded at screening: n = ${liveCounts.titleAbstractExcluded}
-Protocol Screening Diagnostic Flags Detected (across unique records):
+Records in unique screening pool: n = ${liveCounts.uniqueScreened} (Screened: n = ${liveCounts.screenedCount}, Pending: n = ${liveCounts.pendingCount} | Original Research: n = ${liveCounts.screenedOriginal}, Reviews: n = ${liveCounts.screenedReviews})
+Actual records excluded at Title/Abstract screening: n = ${liveCounts.titleAbstractExcluded}
+8-Point Protocol Diagnostic Breakdown (Unique Pool = ${liveCounts.cleanPassCount} Clean + ${liveCounts.anyFlaggedCount} Flagged with >=1 overlapping tag; Total tag hits = ${liveCounts.sumDiagnosticTagHits}):
 ${PRISMA_DIAGNOSTIC_CATEGORIES.map((cat) => {
   const count = liveCounts.diagnosticCounts[cat.code] || 0;
   if (cat.code === 'not_primary_research') {
@@ -601,7 +445,7 @@ ${PRISMA_DIAGNOSTIC_CATEGORIES.map((cat) => {
   }
   return `  - ${cat.label}: n = ${count}`;
 }).join('\n')}
-Records passing all 8 protocol checks: n = ${liveCounts.cleanPassCount}
+Records passing all 8 protocol checks (0 flags): n = ${liveCounts.cleanPassCount}
 
 3b. MULTI-SCALE GEOGRAPHIC ELIGIBILITY & SPATIAL SCALE REPORT
 Target Scope: ${project.geographicEligibility || 'Global'} (Target Scale: ${project.geographicTargetScale || 'Auto-detected'})
@@ -618,20 +462,39 @@ ${geoOutcomeSummary.tierBreakdown
   .join('\n')}
 
 4. FULL-TEXT RETRIEVAL & ELIGIBILITY ASSESSMENT
-Reports sought for retrieval: n = ${liveCounts.fullTextAssessed}
+Reports sought for retrieval: n = ${liveCounts.reportsSought} (Screened ${liveCounts.screenedCount} - Title/Abstract Excl ${liveCounts.titleAbstractExcluded})
+Reports not retrieved: n = ${liveCounts.reportsNotRetrieved}
   - Downloadable / Retrieved Full Text: n = ${liveCounts.retrievalCounts.downloadable} (Institution Confirmed: n = ${liveCounts.retrievalCounts.institutionConfirmed})
   - Needs Institutional Confirmation: n = ${liveCounts.retrievalCounts.needsInstitution}
   - Reports Not Retrieved / Not Accessible: n = ${liveCounts.retrievalCounts.notAccessible}
   - Abstract-Only Records: n = ${liveCounts.retrievalCounts.abstractOnly}
-Reports assessed for eligibility: n = ${liveCounts.fullTextAssessed}
+Reports assessed for eligibility: n = ${liveCounts.fullTextAssessed} (Reports Sought ${liveCounts.reportsSought} - Not Retrieved ${liveCounts.reportsNotRetrieved})
 Full-text exclusions with explicit reasons (n = ${liveCounts.fullTextExcluded}):
 ${Object.entries(liveCounts.exclusionReasonBreakdown)
+  .sort((a, b) => b[1] - a[1])
   .map(([reason, count]) => `  - ${reason}: n = ${count}`)
   .join('\n') || '  - None recorded'}
+Uncertain / Held for Review Iteration deducted before inclusion (n = ${liveCounts.uncertainCount}):
+${liveCounts.reconciliation.uncertainDeducted
+  .map((u) => `  - ${u.article.title} (${u.article.year}): ${u.frameworkRationale}`)
+  .join('\n') || '  - None'}
+Eligibility Equation: ${liveCounts.reconciliation.stageDeductionEquation}
 
-5. INCLUDED IN THE SYSTEMATIC REVIEW
+5. INCLUDED IN THE SYSTEMATIC REVIEW & PROTOCOL VS FRAMEWORK RECONCILIATION
 Total included studies: n = ${liveCounts.includedCount}
-  - Original Research Papers Included: n = ${liveCounts.includedOriginal}
+  - Clean on all 8 PRISMA checks & Included: n = ${liveCounts.reconciliation.includedClean.length}
+  - Included by Screening Framework despite 1+ PRISMA Flag(s): n = ${liveCounts.reconciliation.includedWithFlags.length}
+  - Clean-Pass vs Final Included Bridge: ${liveCounts.reconciliation.cleanPassGapEquation}
+${
+  liveCounts.reconciliation.includedWithFlags.length > 0
+    ? `  - Evidence for Included Studies with Flags:\n${liveCounts.reconciliation.includedWithFlags
+        .map(
+          (e) =>
+            `    * ${e.article.title} (${e.article.year}) | Flags: [${e.triggeredFlagLabels.join(', ')}] | Reason: ${e.frameworkRationale}`
+        )
+        .join('\n')}\n`
+    : ''
+}  - Original Research Papers Included: n = ${liveCounts.includedOriginal}
   - Review Papers Included: n = ${liveCounts.includedReviews}
   - Included Sources Breakdown: ${Object.entries(liveCounts.includedDbCounts).map(([db, c]) => `${db}: ${c}`).join(', ') || 'None'}
   - Studies included in qualitative synthesis: n = ${liveCounts.includedCount}
@@ -1087,18 +950,33 @@ Total included studies: n = ${liveCounts.includedCount}
           <div className="relative">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
               <div className="md:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-4 text-xs space-y-2.5">
-                <span className="font-bold text-white uppercase tracking-wider text-[11px] block">
-                  Reports Sought for Full-Text Retrieval (PRISMA 2020)
-                </span>
-                <p className="text-sm font-bold text-indigo-400 font-mono">
-                  n = {liveCounts.fullTextAssessed}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-white uppercase tracking-wider text-[11px]">
+                    Reports Sought for Full-Text Retrieval (PRISMA 2020)
+                  </span>
+                  <span className="text-sm font-bold text-indigo-400 font-mono">
+                    n = {liveCounts.reportsSought}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 font-mono">
+                  Screened ({liveCounts.screenedCount}) − Title/Abstract Exclusions ({liveCounts.titleAbstractExcluded}) = {liveCounts.reportsSought}
                 </p>
-                <p className="text-[11px] text-slate-400">
-                  Passed initial title/abstract screening ·{' '}
-                  <span className="text-emerald-300 font-mono">
+                {liveCounts.titleAbstractExcluded === 0 && liveCounts.fullTextExcluded > 0 && (
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    0 exclusions occurred at Title/Abstract; all {liveCounts.fullTextExcluded} exclusions were recorded at Full-Text Eligibility Assessment below.
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono">
                     Clean on all 8 checks: n = {liveCounts.cleanPassCount}
                   </span>
-                </p>
+                  <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 font-mono">
+                    Flagged (≥1 check): n = {liveCounts.anyFlaggedCount}
+                  </span>
+                  <span className="text-[10px] text-slate-400 font-mono">
+                    ({liveCounts.cleanPassCount} + {liveCounts.anyFlaggedCount} = {liveCounts.uniqueScreened} unique)
+                  </span>
+                </div>
                 <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-800/80 text-[10px] font-mono">
                   <div className="px-2 py-1 rounded bg-emerald-950/40 border border-emerald-800/50 text-emerald-300 flex justify-between">
                     <span>Downloadable PDF:</span>
@@ -1117,17 +995,28 @@ Total included studies: n = ${liveCounts.includedCount}
                     <strong>n = {liveCounts.retrievalCounts.abstractOnly}</strong>
                   </div>
                 </div>
+                {liveCounts.reportsNotRetrieved > 0 && (
+                  <div className="px-2.5 py-1.5 rounded bg-amber-950/40 border border-amber-700/50 text-[10px] text-amber-200 font-mono flex justify-between">
+                    <span>Reports Not Retrieved (Deducted before Eligibility):</span>
+                    <strong>−{liveCounts.reportsNotRetrieved}</strong>
+                  </div>
+                )}
               </div>
 
-              <div className="md:col-span-5 bg-rose-950/30 border border-rose-800/60 rounded-xl p-4 text-xs space-y-1.5">
-                <div className="flex items-center justify-between border-b border-rose-900/50 pb-1">
+              <div className="md:col-span-5 bg-rose-950/30 border border-rose-800/60 rounded-xl p-4 text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-1 border-b border-rose-900/50 pb-1.5">
                   <span className="font-bold text-rose-300 uppercase tracking-wider text-[11px]">
-                    Excluded at Screening / Flagged
+                    T/A Excl. &amp; 8-Point Protocol Flags
                   </span>
-                  <span className="font-bold text-rose-400 font-mono">
-                    n = {liveCounts.titleAbstractExcluded} excl. · {liveCounts.anyFlaggedCount} flagged
+                  <span className="font-bold text-rose-300 font-mono text-[11px]">
+                    {liveCounts.titleAbstractExcluded} T/A excl. · {liveCounts.anyFlaggedCount} flagged
                   </span>
                 </div>
+                <p className="text-[10px] text-rose-200/80 leading-relaxed">
+                  <strong className="text-white">{liveCounts.uniqueScreened}</strong> unique ={' '}
+                  <strong className="text-emerald-300">{liveCounts.cleanPassCount}</strong> clean (0/8 checks) +{' '}
+                  <strong className="text-rose-300">{liveCounts.anyFlaggedCount}</strong> with ≥1 overlapping flag (Σ {liveCounts.sumDiagnosticTagHits} total hits).
+                </p>
                 <div className="grid grid-cols-1 gap-0.5 text-[10px] text-rose-200/90">
                   {PRISMA_DIAGNOSTIC_CATEGORIES.map((cat) => (
                     <div key={cat.code} className="flex justify-between gap-2">
@@ -1137,6 +1026,22 @@ Total included studies: n = ${liveCounts.includedCount}
                       </span>
                     </div>
                   ))}
+                </div>
+                <div className="pt-1.5 border-t border-rose-900/50 text-[10px] text-slate-300 font-mono flex flex-wrap gap-x-2 gap-y-0.5">
+                  <span className="text-rose-200 font-semibold">Flagged Fate:</span>
+                  <span>Excl: {liveCounts.reconciliation.flaggedExcluded.length}</span>
+                  <span>·</span>
+                  <span>Uncertain: {liveCounts.reconciliation.flaggedUncertain.length}</span>
+                  <span>·</span>
+                  <span className="text-emerald-300">
+                    Included w/ Override/Fit: {liveCounts.reconciliation.includedWithFlags.length}
+                  </span>
+                  {liveCounts.reconciliation.flaggedPending.length > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>Pending: {liveCounts.reconciliation.flaggedPending.length}</span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -1149,43 +1054,117 @@ Total included studies: n = ${liveCounts.includedCount}
           {/* STAGE 4: FULL-TEXT ELIGIBILITY ASSESSMENT */}
           <div className="relative">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-              <div className="md:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-4 text-xs">
-                <span className="font-bold text-white uppercase tracking-wider text-[11px] block mb-1">
-                  Full Texts Assessed for Eligibility
-                </span>
-                <p className="text-sm font-bold text-white font-mono">
-                  n = {liveCounts.fullTextAssessed}
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">
-                  Screened against predefined PICOC, methodology, year window ({project.publicationYears}), and study area ({project.geographicEligibility}).
-                </p>
-              </div>
-
-              <div className="md:col-span-5 bg-rose-950/30 border border-rose-800/60 rounded-xl p-4 text-xs space-y-1.5">
-                <div className="flex items-center justify-between border-b border-rose-900/50 pb-1">
-                  <span className="font-bold text-rose-300 uppercase tracking-wider text-[11px]">
-                    Full-Text Exclusions
+              <div className="md:col-span-6 bg-slate-900 border border-slate-800 rounded-xl p-4 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-white uppercase tracking-wider text-[11px]">
+                    Full Texts Assessed for Eligibility
                   </span>
-                  <span className="font-bold text-rose-400 font-mono">
-                    n = {liveCounts.fullTextExcluded}
+                  <span className="text-sm font-bold text-white font-mono">
+                    n = {liveCounts.fullTextAssessed}
                   </span>
                 </div>
-                {Object.keys(liveCounts.exclusionReasonBreakdown).length > 0 ? (
-                  <div className="space-y-1 pt-1">
-                    {Object.entries(liveCounts.exclusionReasonBreakdown).map(([reason, count]) => (
-                      <div key={reason} className="text-[11px] text-rose-200/90 flex justify-between">
-                        <span className="truncate pr-2" title={reason}>
-                          • {reason}
-                        </span>
-                        <span className="font-mono font-bold shrink-0">n = {count}</span>
-                      </div>
-                    ))}
+                <p className="text-[11px] text-slate-300 font-mono">
+                  Reports Sought ({liveCounts.reportsSought}) − Not Retrieved ({liveCounts.reportsNotRetrieved}) = {liveCounts.fullTextAssessed}
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Screened against predefined PICOC, methodology, year window ({project.publicationYears}), and study area ({project.geographicEligibility}).
+                </p>
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                    Included: {liveCounts.includedCount}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300">
+                    FT Excluded: {liveCounts.fullTextExcluded}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                    Uncertain / Held: {liveCounts.uncertainCount}
+                  </span>
+                </div>
+              </div>
+
+              <div className="md:col-span-6 bg-rose-950/30 border border-rose-800/60 rounded-xl p-4 text-xs space-y-2">
+                <div className="flex items-center justify-between border-b border-rose-900/50 pb-1.5">
+                  <span className="font-bold text-rose-300 uppercase tracking-wider text-[11px]">
+                    Eligibility Deductions (Exclusions + Uncertain)
+                  </span>
+                  <span className="font-bold text-rose-300 font-mono">
+                    −{liveCounts.fullTextExcluded + liveCounts.uncertainCount} total
+                  </span>
+                </div>
+
+                {/* Full-text exclusions */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-rose-200">
+                    <span>1. Full-Text Exclusions</span>
+                    <span className="font-mono text-rose-400">n = {liveCounts.fullTextExcluded}</span>
                   </div>
-                ) : (
-                  <p className="text-[11px] text-rose-300/60 italic">
-                    Exclusions will list specific reasons here.
-                  </p>
-                )}
+                  {Object.keys(liveCounts.exclusionReasonBreakdown).length > 0 ? (
+                    <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                      {Object.entries(liveCounts.exclusionReasonBreakdown)
+                        .sort((a, b) => b[1] - a[1])
+                        .map(([reason, count]) => (
+                          <div key={reason} className="text-[10px] text-rose-200/90 flex justify-between gap-2">
+                            <span className="truncate" title={reason}>
+                              • {reason}
+                            </span>
+                            <span className="font-mono font-bold shrink-0">n = {count}</span>
+                          </div>
+                        ))}
+                    </div>
+                  ) : (
+                    <p className="text-[10px] text-rose-300/60 italic">
+                      No full-text exclusions recorded.
+                    </p>
+                  )}
+                </div>
+
+                {/* Uncertain / Held for Review Iteration */}
+                <div className="pt-1.5 border-t border-rose-900/50 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-amber-200">
+                    <span>2. Uncertain / Held for Review Iteration</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-amber-300">n = {liveCounts.uncertainCount}</span>
+                      {liveCounts.uncertainCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDiagnosticFilter('all');
+                            setSelectedNotPrimarySubFilter('all');
+                            setSelectedProtocolFilter('uncertain_deducted');
+                          }}
+                          className="text-[10px] font-semibold text-amber-200 underline hover:text-white cursor-pointer"
+                        >
+                          Inspect ({liveCounts.uncertainCount})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {liveCounts.reconciliation.uncertainDeducted.length > 0 ? (
+                    <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                      {liveCounts.reconciliation.uncertainDeducted.map((u) => (
+                        <div
+                          key={u.article.id}
+                          className="text-[10px] bg-amber-950/40 border border-amber-800/40 rounded px-2 py-1 text-amber-100/90"
+                        >
+                          <div className="font-semibold truncate" title={u.article.title}>
+                            • {u.article.title} ({u.article.year})
+                          </div>
+                          <div className="text-[9px] text-amber-200/80 truncate" title={u.frameworkRationale}>
+                            {u.frameworkRationale}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[10px] text-slate-400">
+                      0 uncertain records held back from final inclusion.
+                    </p>
+                  )}
+                </div>
+
+                <div className="pt-1.5 border-t border-rose-900/50 text-[10px] font-mono text-emerald-200 bg-slate-950/60 px-2.5 py-1.5 rounded">
+                  {liveCounts.reconciliation.stageDeductionEquation}
+                </div>
               </div>
             </div>
 
@@ -1566,6 +1545,216 @@ Total included studies: n = ${liveCounts.includedCount}
           </div>
         </div>
 
+        {/* PRISMA 8-Point Protocol vs. Screening Framework (PICOC & Reviewer Decisions) Reconciliation */}
+        <div className="bg-slate-950 border border-indigo-500/35 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-indigo-400" />
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">
+                  PRISMA 8-Point Protocol vs. Screening Framework Reconciliation
+                </h4>
+                <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[10px] font-mono">
+                  Clean ({liveCounts.cleanPassCount}) vs Final Included ({liveCounts.includedCount})
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Explains exact study-level reconciliation between automated 8-point PRISMA diagnostic flags and final Screening Framework verdicts (PICOC alignment, concept criteria, and manual reviewer overrides).
+              </p>
+            </div>
+            <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[10px] font-mono text-emerald-300 shrink-0">
+              {liveCounts.reconciliation.cleanPassGapEquation}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
+            {/* Column 1: Clean on all 8 checks & Included */}
+            <div className="bg-slate-900/90 border border-emerald-800/50 rounded-xl p-3 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-emerald-300 text-[11px]">
+                  Clean on 8 Checks &amp; Included
+                </span>
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono font-bold text-[11px]">
+                  n = {liveCounts.reconciliation.includedClean.length}
+                </span>
+              </div>
+              <p className="text-[10px] text-slate-400 leading-relaxed">
+                Zero PRISMA diagnostic warnings (0/8 flags) AND approved by the Screening Framework.
+                {liveCounts.reconciliation.cleanButExcluded.length +
+                  liveCounts.reconciliation.cleanButUncertain.length +
+                  liveCounts.reconciliation.cleanButPending.length >
+                  0 && (
+                  <>
+                    {' '}
+                    ({liveCounts.reconciliation.cleanButExcluded.length} clean excluded,{' '}
+                    {liveCounts.reconciliation.cleanButUncertain.length} clean uncertain,{' '}
+                    {liveCounts.reconciliation.cleanButPending.length} clean pending.)
+                  </>
+                )}
+              </p>
+              {liveCounts.reconciliation.cleanButExcluded.length +
+                liveCounts.reconciliation.cleanButUncertain.length +
+                liveCounts.reconciliation.cleanButPending.length >
+                0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedDiagnosticFilter('all');
+                    setSelectedNotPrimarySubFilter('all');
+                    setSelectedProtocolFilter('clean_not_included');
+                  }}
+                  className="text-[10px] font-semibold text-amber-300 underline hover:text-white cursor-pointer"
+                >
+                  Inspect Clean-Pass Not Included (
+                  {liveCounts.reconciliation.cleanButExcluded.length +
+                    liveCounts.reconciliation.cleanButUncertain.length +
+                    liveCounts.reconciliation.cleanButPending.length}
+                  )
+                </button>
+              )}
+            </div>
+
+            {/* Column 2: Included Despite 1+ PRISMA Flag(s) */}
+            <div className="bg-slate-900/90 border border-indigo-700/60 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-indigo-300 text-[11px]">
+                  Included Despite PRISMA Flag(s)
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-200 font-mono font-bold text-[11px]">
+                    n = {liveCounts.reconciliation.includedWithFlags.length}
+                  </span>
+                  {liveCounts.reconciliation.includedWithFlags.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDiagnosticFilter('all');
+                        setSelectedNotPrimarySubFilter('all');
+                        setSelectedProtocolFilter('included_with_flags');
+                      }}
+                      className="text-[10px] font-semibold text-indigo-300 underline hover:text-white cursor-pointer"
+                    >
+                      Inspect All
+                    </button>
+                  )}
+                </div>
+              </div>
+              {liveCounts.reconciliation.includedWithFlags.length > 0 ? (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {liveCounts.reconciliation.includedWithFlags.map((item) => (
+                    <div
+                      key={item.article.id}
+                      className="bg-slate-950 border border-slate-800 rounded-lg p-2 text-[10px] space-y-1"
+                    >
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="font-semibold text-white truncate" title={item.article.title}>
+                          {item.article.title} ({item.article.year})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setDetailArticleId(item.article.id)}
+                          className="text-[9px] text-indigo-300 underline shrink-0 cursor-pointer"
+                        >
+                          Evidence
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {item.triggeredFlagLabels.map((lbl) => (
+                          <span
+                            key={lbl}
+                            className="px-1.5 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/25 text-[9px]"
+                          >
+                            PRISMA Flag: {lbl}
+                          </span>
+                        ))}
+                      </div>
+                      <p className="text-[9px] text-emerald-300/90 leading-snug">
+                        {item.frameworkRationale}
+                        {item.hasAccessOrMetadataOnlyFlags
+                          ? ' (Retrieval/metadata availability warning; topic matches PICOC.)'
+                          : ''}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[10px] text-slate-400">
+                  All included studies passed all 8 PRISMA checks with zero flags.
+                </p>
+              )}
+            </div>
+
+            {/* Column 3: Deducted at Eligibility (Uncertain / Held) */}
+            <div className="bg-slate-900/90 border border-amber-700/60 rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-amber-300 text-[11px]">
+                  Deducted as Uncertain / Held
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 font-mono font-bold text-[11px]">
+                    n = {liveCounts.reconciliation.uncertainDeducted.length}
+                  </span>
+                  {liveCounts.reconciliation.uncertainDeducted.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDiagnosticFilter('all');
+                        setSelectedNotPrimarySubFilter('all');
+                        setSelectedProtocolFilter('uncertain_deducted');
+                      }}
+                      className="text-[10px] font-semibold text-amber-300 underline hover:text-white cursor-pointer"
+                    >
+                      Inspect All
+                    </button>
+                  )}
+                </div>
+              </div>
+              {liveCounts.reconciliation.uncertainDeducted.length > 0 ? (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {liveCounts.reconciliation.uncertainDeducted.map((item) => (
+                    <div
+                      key={item.article.id}
+                      className="bg-slate-950 border border-slate-800 rounded-lg p-2 text-[10px] space-y-1"
+                    >
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="font-semibold text-white truncate" title={item.article.title}>
+                          {item.article.title} ({item.article.year})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setDetailArticleId(item.article.id)}
+                          className="text-[9px] text-amber-300 underline shrink-0 cursor-pointer"
+                        >
+                          Inspect
+                        </button>
+                      </div>
+                      <p className="text-[9px] text-amber-200/90 leading-snug">
+                        {item.frameworkRationale}
+                      </p>
+                      {item.triggeredFlagLabels.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {item.triggeredFlagLabels.map((lbl) => (
+                            <span
+                              key={lbl}
+                              className="px-1.5 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/25 text-[9px]"
+                            >
+                              {lbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[10px] text-slate-400">
+                  No assessed records are pending in Uncertain / Review Iteration status.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+
         {/* Search & PRISMA Protocol Iteration Filter Bar */}
         <div className="space-y-3">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
@@ -1574,7 +1763,23 @@ Total included studies: n = ${liveCounts.includedCount}
               {(
                 [
                   { id: 'all', label: 'All Records' },
-                  { id: 'included', label: 'PRISMA Included' },
+                  { id: 'included', label: `PRISMA Included (${liveCounts.includedCount})` },
+                  {
+                    id: 'included_with_flags',
+                    label: `Included w/ Flags (${liveCounts.reconciliation.includedWithFlags.length})`,
+                  },
+                  {
+                    id: 'uncertain_deducted',
+                    label: `Uncertain / Deducted (${liveCounts.reconciliation.uncertainDeducted.length})`,
+                  },
+                  {
+                    id: 'clean_not_included',
+                    label: `Clean Not Included (${
+                      liveCounts.reconciliation.cleanButExcluded.length +
+                      liveCounts.reconciliation.cleanButUncertain.length +
+                      liveCounts.reconciliation.cleanButPending.length
+                    })`,
+                  },
                   { id: 'excluded_archived', label: 'PRISMA Excluded (Preserved)' },
                   { id: 'needs_iteration', label: 'Review Iteration / Uncertain' },
                   { id: 'has_iterations', label: 'Has Iteration Log' },
@@ -1902,7 +2107,7 @@ Total included studies: n = ${liveCounts.includedCount}
                           </div>
                         </td>
 
-                        <td className="py-3 px-3 max-w-[300px]">
+                        <td className="py-3 px-3 max-w-[320px] space-y-1">
                           {detectedFlags.length === 0 ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                               <ShieldCheck className="w-3 h-3" />
@@ -1922,6 +2127,21 @@ Total included studies: n = ${liveCounts.includedCount}
                                 </span>
                               ))}
                             </div>
+                          )}
+                          {(art.reviewerNotes || art.decisionReason || art.aiReason) && (
+                            <p
+                              className={`text-[10px] leading-snug line-clamp-2 ${
+                                art.decision === 'include'
+                                  ? 'text-emerald-300/85'
+                                  : art.decision === 'uncertain'
+                                  ? 'text-amber-200/85'
+                                  : 'text-slate-400'
+                              }`}
+                              title={art.reviewerNotes || art.decisionReason || art.aiReason}
+                            >
+                              {art.manualOverride ? 'Manual Override: ' : 'Framework: '}
+                              {art.reviewerNotes || art.decisionReason || art.aiReason}
+                            </p>
                           )}
                         </td>
 

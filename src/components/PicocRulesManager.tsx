@@ -897,7 +897,7 @@ export const PicocRulesManager: React.FC<PicocRulesManagerProps> = ({
                   })}
                 </div>
                 <p className="text-[10px] text-slate-400">
-                  Auto / Hierarchical matches exact places AND smaller sub-scales inside them (e.g., Woreda &amp; Watershed studies pass a Country or Regional target, while mismatched places trigger PRISMA Wrong Study Area).
+                  Auto / Hierarchical matches exact places AND smaller sub-scales inside them (e.g., Woreda &amp; Watershed studies pass a Country or Regional target, while mismatched explicit places flag Does Not Fulfill PRISMA Protocol; Global or Unspecified never restricts inclusion).
                 </p>
               </div>
             </div>

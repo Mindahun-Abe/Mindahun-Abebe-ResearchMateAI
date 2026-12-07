@@ -6,6 +6,7 @@ import {
   ResearchQuestion,
   ReviewProject,
 } from '../types';
+import { scopedStorageKey } from './workspaceScope';
 
 export const PROTOCOL_SCHEMA_VERSION = 2;
 
@@ -393,7 +394,7 @@ export function applyProtocolSnapshotToProject(
 export function loadProtocolVaultMap(): Record<string, ProtocolVaultSnapshot> {
   if (typeof localStorage === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(VAULT_STORAGE_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(VAULT_STORAGE_KEY));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -421,7 +422,7 @@ export function saveProjectProtocolToVault(
             id: project.id,
           });
     map[project.id] = resolved;
-    localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedStorageKey(VAULT_STORAGE_KEY), JSON.stringify(map));
     return map[project.id];
   } catch {
     return snapshot;
@@ -439,7 +440,7 @@ export function saveAllProjectProtocolsToVault(projects: ReviewProject[]) {
       const merged = prev ? mergeProtocolSnapshotsPreservingData(snap, prev) : snap;
       map[proj.id] = extractProtocolSnapshot({ ...snap, ...merged, id: proj.id });
     }
-    localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedStorageKey(VAULT_STORAGE_KEY), JSON.stringify(map));
   } catch {
     // Ignore storage errors
   }
@@ -450,14 +451,14 @@ export function removeProjectProtocolFromVault(projectId: string) {
   try {
     const map = loadProtocolVaultMap();
     delete map[projectId];
-    localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedStorageKey(VAULT_STORAGE_KEY), JSON.stringify(map));
 
-    const revRaw = localStorage.getItem(REVISIONS_STORAGE_KEY);
+    const revRaw = localStorage.getItem(scopedStorageKey(REVISIONS_STORAGE_KEY));
     if (revRaw) {
       const revMap = JSON.parse(revRaw);
       if (revMap && typeof revMap === 'object') {
         delete revMap[projectId];
-        localStorage.setItem(REVISIONS_STORAGE_KEY, JSON.stringify(revMap));
+        localStorage.setItem(scopedStorageKey(REVISIONS_STORAGE_KEY), JSON.stringify(revMap));
       }
     }
   } catch {}
@@ -466,7 +467,7 @@ export function removeProjectProtocolFromVault(projectId: string) {
 export function loadLocalProtocolRevisions(projectId: string): ProtocolVaultRevision[] {
   if (typeof localStorage === 'undefined' || !projectId) return [];
   try {
-    const raw = localStorage.getItem(REVISIONS_STORAGE_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(REVISIONS_STORAGE_KEY));
     if (!raw) return [];
     const map = JSON.parse(raw);
     const list = map?.[projectId];
@@ -495,7 +496,7 @@ export function appendLocalProtocolRevision(
   if (typeof localStorage === 'undefined') return revision;
 
   try {
-    const raw = localStorage.getItem(REVISIONS_STORAGE_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(REVISIONS_STORAGE_KEY));
     const map: Record<string, ProtocolVaultRevision[]> = raw ? JSON.parse(raw) || {} : {};
     const existing = Array.isArray(map[project.id]) ? map[project.id] : [];
     const latest = existing[0];
@@ -507,7 +508,7 @@ export function appendLocalProtocolRevision(
 
     const next = [revision, ...existing].slice(0, MAX_LOCAL_REVISIONS_PER_PROJECT);
     map[project.id] = next;
-    localStorage.setItem(REVISIONS_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedStorageKey(REVISIONS_STORAGE_KEY), JSON.stringify(map));
     return revision;
   } catch {
     return revision;

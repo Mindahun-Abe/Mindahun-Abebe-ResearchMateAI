@@ -9,6 +9,9 @@ import { computeAuthoritativePrismaCounts } from '../src/utils/deterministicScre
 import { Article, OnlineSearchSession, ReviewProject } from '../src/types';
 
 const BASE_URL = 'http://localhost:3000';
+const TEST_WORKSPACE_HEADERS = {
+  'X-Workspace-Id': `test_ws_del_ret_${Date.now()}`,
+};
 
 function makeTestArticle(id: string, projectId: string, overrides: Partial<Article> = {}): Article {
   return {
@@ -28,7 +31,7 @@ function makeTestArticle(id: string, projectId: string, overrides: Partial<Artic
 }
 
 async function fetchTestProject(projectId: string): Promise<ReviewProject> {
-  const res = await fetch(`${BASE_URL}/api/projects`);
+  const res = await fetch(`${BASE_URL}/api/projects`, { headers: TEST_WORKSPACE_HEADERS });
   assert.strictEqual(res.ok, true, `GET /api/projects failed: ${res.status}`);
   const data = await res.json();
   const found = (data.projects || []).find((p: ReviewProject) => p.id === projectId);
@@ -47,7 +50,7 @@ async function main() {
     // 0. Create isolated temporary project folder on disk via API
     const createRes = await fetch(`${BASE_URL}/api/projects`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         project: {
           id: testProjId,
@@ -87,14 +90,14 @@ async function main() {
 
     const chunk1Res = await fetch(`${BASE_URL}/api/projects/${testProjId}/articles/bulk`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articles: batch1 }),
     });
     assert.strictEqual(chunk1Res.ok, true);
 
     const chunk2Res = await fetch(`${BASE_URL}/api/projects/${testProjId}/articles/bulk`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articles: batch2 }),
     });
     assert.strictEqual(chunk2Res.ok, true);
@@ -107,7 +110,7 @@ async function main() {
     const idsToDelete = batch1.slice(0, 256).map((a) => a.id);
     const del256Res = await fetch(`${BASE_URL}/api/projects/${testProjId}/articles/bulk-remove`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articleIds: idsToDelete, mode: 'ids' }),
     });
     assert.strictEqual(del256Res.ok, true);
@@ -142,7 +145,7 @@ async function main() {
     // 3. Clear remaining articles (mode: 'all') + verify deleted-online-articles endpoints eliminated
     const clearRes = await fetch(`${BASE_URL}/api/projects/${testProjId}/articles/bulk-remove`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: 'all' }),
     });
     assert.strictEqual(clearRes.ok, true);
@@ -159,14 +162,16 @@ async function main() {
     );
     assert.strictEqual(mergedAfterClear[0].articles.length, 0, 'Cleared 256+ folder must stay 0 on refresh');
 
-    const delOnlineGet = await fetch(`${BASE_URL}/api/projects/${testProjId}/deleted-online-articles`);
+    const delOnlineGet = await fetch(`${BASE_URL}/api/projects/${testProjId}/deleted-online-articles`, {
+      headers: TEST_WORKSPACE_HEADERS,
+    });
     const delOnlineJson = await delOnlineGet.json();
     assert.strictEqual(delOnlineJson.count, 0);
     assert.deepStrictEqual(delOnlineJson.items, []);
 
     const restoreAttempt = await fetch(`${BASE_URL}/api/projects/${testProjId}/deleted-online-articles/restore`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ archiveIds: ['any'], restoreMode: 'unscreened' }),
     });
     assert.strictEqual(restoreAttempt.status, 410, 'Restore endpoint must return 410 Gone');
@@ -185,7 +190,7 @@ async function main() {
     ];
     await fetch(`${BASE_URL}/api/projects/${testProjId}/articles`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articles: existingSeed }),
     });
 
@@ -210,7 +215,7 @@ async function main() {
     };
     const saveSessRes = await fetch(`${BASE_URL}/api/projects/${testProjId}/online-search-sessions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: sessionPayload }),
     });
     assert.strictEqual(saveSessRes.ok, true);
@@ -261,7 +266,7 @@ async function main() {
 
     const importRes = await fetch(`${BASE_URL}/api/projects/${testProjId}/articles/import-retrieved`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sessionId: 'sess-spec-1',
         mode: 'metadata',
@@ -324,13 +329,13 @@ async function main() {
     };
     await fetch(`${BASE_URL}/api/projects/${testProjId}/online-search-sessions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: extraSession }),
     });
 
     const delOneRes = await fetch(
       `${BASE_URL}/api/projects/${testProjId}/online-search-sessions/sess-spec-delete-me`,
-      { method: 'DELETE' }
+      { method: 'DELETE', headers: TEST_WORKSPACE_HEADERS }
     );
     assert.strictEqual(delOneRes.ok, true);
     const delOneJson = await delOneRes.json();
@@ -360,6 +365,7 @@ async function main() {
 
     const clearSessRes = await fetch(`${BASE_URL}/api/projects/${testProjId}/online-search-sessions`, {
       method: 'DELETE',
+      headers: TEST_WORKSPACE_HEADERS,
     });
     assert.strictEqual(clearSessRes.ok, true);
     const clearSessJson = await clearSessRes.json();
@@ -386,7 +392,10 @@ async function main() {
   } finally {
     clearProjectDeletionTombstones(testProjId);
     try {
-      await fetch(`${BASE_URL}/api/projects/${testProjId}`, { method: 'DELETE' });
+      await fetch(`${BASE_URL}/api/projects/${testProjId}`, {
+        method: 'DELETE',
+        headers: TEST_WORKSPACE_HEADERS,
+      });
     } catch {}
   }
 }

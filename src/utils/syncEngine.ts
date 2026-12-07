@@ -6,6 +6,7 @@ import {
   mergeProtocolSnapshotsPreservingData,
   saveAllProjectProtocolsToVault,
 } from './protocolVault';
+import { scopedStorageKey } from './workspaceScope';
 
 export type SyncStatus = 'Synced' | 'Synchronizing' | 'Offline' | 'Sync Failed';
 
@@ -39,7 +40,7 @@ interface ProjectDeletionTombstones {
 
 function loadAllDeletionTombstones(): Record<string, ProjectDeletionTombstones> {
   try {
-    const raw = localStorage.getItem(DELETED_TOMBSTONES_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(DELETED_TOMBSTONES_KEY));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -50,7 +51,7 @@ function loadAllDeletionTombstones(): Record<string, ProjectDeletionTombstones> 
 
 function saveAllDeletionTombstones(map: Record<string, ProjectDeletionTombstones>) {
   try {
-    localStorage.setItem(DELETED_TOMBSTONES_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedStorageKey(DELETED_TOMBSTONES_KEY), JSON.stringify(map));
   } catch {
     // Ignore storage quota errors
   }
@@ -137,7 +138,7 @@ export function filterOutDeletedArticles(
 
 export function loadWorkspaceUiState(): WorkspaceUiState {
   try {
-    const raw = localStorage.getItem(WORKSPACE_UI_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(WORKSPACE_UI_KEY));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -149,7 +150,7 @@ export function loadWorkspaceUiState(): WorkspaceUiState {
 export function saveWorkspaceUiState(state: WorkspaceUiState) {
   try {
     localStorage.setItem(
-      WORKSPACE_UI_KEY,
+      scopedStorageKey(WORKSPACE_UI_KEY),
       JSON.stringify({
         ...loadWorkspaceUiState(),
         ...state,
@@ -163,7 +164,7 @@ export function saveWorkspaceUiState(state: WorkspaceUiState) {
 
 export function loadOfflineQueue(): OfflineSyncOperation[] {
   try {
-    const raw = localStorage.getItem(QUEUE_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(QUEUE_KEY));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -173,7 +174,7 @@ export function loadOfflineQueue(): OfflineSyncOperation[] {
 
 function saveOfflineQueue(ops: OfflineSyncOperation[]) {
   try {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(ops.slice(-200)));
+    localStorage.setItem(scopedStorageKey(QUEUE_KEY), JSON.stringify(ops.slice(-200)));
   } catch {
     // Ignore storage quota errors
   }
@@ -200,7 +201,7 @@ export function enqueueOfflineSyncOp(
 
 export function getProjectVersions(): Record<string, number> {
   try {
-    const raw = localStorage.getItem(VERSIONS_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(VERSIONS_KEY));
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
@@ -211,14 +212,14 @@ export function setProjectVersion(projectId: string, version: number) {
   try {
     const map = getProjectVersions();
     map[projectId] = version;
-    localStorage.setItem(VERSIONS_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedStorageKey(VERSIONS_KEY), JSON.stringify(map));
   } catch {}
 }
 
 export function cacheProjectsOffline(projects: ReviewProject[]) {
   saveAllProjectProtocolsToVault(projects);
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(projects));
+    localStorage.setItem(scopedStorageKey(CACHE_KEY), JSON.stringify(projects));
   } catch {
     // Fallback if heavy fullText PDFs exceed browser 5MB localStorage quota: keep full protocol + lightweight articles
     try {
@@ -226,19 +227,19 @@ export function cacheProjectsOffline(projects: ReviewProject[]) {
         ...p,
         articles: (p.articles || []).map(({ fullText: _ft, pages: _pg, ...rest }) => rest),
       }));
-      localStorage.setItem(CACHE_KEY, JSON.stringify(compact));
+      localStorage.setItem(scopedStorageKey(CACHE_KEY), JSON.stringify(compact));
     } catch {
       // Never leave an outdated stale 256+ article snapshot sitting in localStorage after deletions/updates
       try {
-        localStorage.removeItem(CACHE_KEY);
+        localStorage.removeItem(scopedStorageKey(CACHE_KEY));
         const shells = projects.map((p) => ({
           ...p,
           articles: [],
         }));
-        localStorage.setItem(CACHE_KEY, JSON.stringify(shells));
+        localStorage.setItem(scopedStorageKey(CACHE_KEY), JSON.stringify(shells));
       } catch {
         try {
-          localStorage.removeItem(CACHE_KEY);
+          localStorage.removeItem(scopedStorageKey(CACHE_KEY));
         } catch {}
       }
     }
@@ -247,7 +248,7 @@ export function cacheProjectsOffline(projects: ReviewProject[]) {
 
 export function loadCachedOfflineProjects(): ReviewProject[] {
   try {
-    const raw = localStorage.getItem(CACHE_KEY);
+    const raw = localStorage.getItem(scopedStorageKey(CACHE_KEY));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {

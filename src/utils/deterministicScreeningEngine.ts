@@ -20,7 +20,7 @@ import {
 
 export const DETERMINISTIC_SCREENING_MODEL_ID = 'researchmate-deterministic-slr-v2';
 export const DETERMINISTIC_GEMINI_MODEL_ID = 'gemini-4-hydrogen';
-export const DETERMINISTIC_PROMPT_VERSION = 'prisma2020-screen-v2.0';
+export const DETERMINISTIC_PROMPT_VERSION = 'prisma2020-screen-v2.1';
 export const DETERMINISTIC_SEED = 42;
 
 // ---------------------------------------------------------------------------
@@ -207,6 +207,14 @@ export function computeProtocolCriteriaDescriptor(project: ReviewProject): Proto
     .map(([k, v]) => [normalizeTextCanonical(k), normalizeTextCanonical(String(v || ''))] as const)
     .sort((a, b) => a[0].localeCompare(b[0]));
 
+  const sortedResearchQuestions = [...(project?.researchQuestions || [])]
+    .map((rq) => ({
+      code: normalizeTextCanonical(rq?.code),
+      question: normalizeTextCanonical(rq?.question),
+      mainEvidenceToCollect: normalizeTextCanonical(rq?.mainEvidenceToCollect),
+    }))
+    .sort((a, b) => `${a.code}:${a.question}`.localeCompare(`${b.code}:${b.question}`));
+
   const canonicalPayload = {
     protocolId,
     protocolVersion,
@@ -236,6 +244,7 @@ export function computeProtocolCriteriaDescriptor(project: ReviewProject): Proto
       outcome: normalizeTextCanonical(project?.picoc?.outcome),
       context: normalizeTextCanonical(project?.picoc?.context),
     },
+    researchQuestions: sortedResearchQuestions,
     inclusionCriteria: sortedInclusionCriteria,
     standardExclusionReasons: sortedExclusionReasons,
   };

@@ -177,7 +177,9 @@ export const TitleScreeningWorkbench: React.FC<TitleScreeningWorkbenchProps> = (
 
     const includeSources = [
       project.title || '',
-      project.geographicEligibility || '',
+      /^\s*(?:global|worldwide|unspecified|not\s+specified|none|any|n\/a)\s*$/i.test(project.geographicEligibility || '')
+        ? ''
+        : project.geographicEligibility || '',
       ...project.inclusionCriteria.map((c) => c.includeRule || ''),
       ...Object.values(project.picoc || {}).filter((v): v is string => typeof v === 'string'),
       ...Object.values(project.frameworkFields || {}).filter((v): v is string => typeof v === 'string'),

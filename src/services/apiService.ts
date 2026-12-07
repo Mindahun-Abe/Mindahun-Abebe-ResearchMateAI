@@ -57,6 +57,7 @@ import {
   sanitizeAuthorsList,
   validateArticleMetadata,
 } from '../utils/citationFormatter';
+import { getWorkspaceRequestHeaders } from '../utils/workspaceScope';
 
 export interface CrossrefResult {
   doi: string;
@@ -185,6 +186,13 @@ function extractCriterionTerms(ruleText: string): string[] {
   );
 }
 
+const PLACEHOLDER_PROTOCOL_TEXT_REGEX =
+  /^\s*(?:|global|globally|worldwide|all\s+countries|all\s+regions|any|any\s+region|international|no\s+geographic\s+restriction|unrestricted|unspecified|not\s+specified|none|n\/a|na|not\s+applicable|all\s+years|target\s+subject\s+or\s+problem\s+domain|technology\s+or\s+intervention\s+under\s+review|baseline,\s*control,\s*or\s+alternative\s+approach|synthesized\s+findings\s+and\s+performance\s+metrics|operational\s+or\s+empirical\s+research\s+setting|main\s+population\s*\/\s*target\s+domain|core\s+intervention\s*\/\s+methodology|comparator\s*\/\s+baseline\s+condition|primary\s+outcome\s*\/\s+evaluation\s+metric|study\s+setting\s*\/\s+geographic\s*&\s*temporal\s+context)\s*$/i;
+
+function isPlaceholderProtocolValue(val?: string): boolean {
+  return !val || PLACEHOLDER_PROTOCOL_TEXT_REGEX.test(val.trim());
+}
+
 function parseYearRange(pubYears?: string): { minYear?: number; maxYear?: number } {
   if (!pubYears) return {};
   const matches = pubYears.match(/\b(19\d{2}|20\d{2})\b/g);
@@ -310,9 +318,9 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
   let inclusionHits = 0;
   let totalInclusionCriteriaChecked = 0;
 
-  if (!geoAssessment.isEligible) {
+  if (!geoAssessment.isEligible && geoAssessment.isStrictGeographicScope && geoAssessment.detectedScale !== 'unspecified') {
     violatedExclusions.push(
-      `Wrong Study Area (${geoAssessment.detectedScaleLabel}): ${geoAssessment.interpretiveSummary}`
+      `Does Not Fulfill PRISMA Protocol (${geoAssessment.detectedScaleLabel}): ${geoAssessment.interpretiveSummary}`
     );
   } else if (geoAssessment.detectedScale !== 'unspecified') {
     metInclusions.push(
@@ -321,11 +329,15 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
   }
 
   for (const crit of criteria) {
-    const isGeoCrit = /\b(geo|geography|geographic|geographical|location|region|area|study\s*area|study\s*site|setting|context|country|countries|nation|zonal|woreda|watershed|catchment|basin|spatial|place)\b/i.test(
+    const isGeoCrit = /\b(geo|geography|geographic|geographical|location|region|area|study\s*area|study\s*site|country|countries|nation|zonal|woreda|watershed|catchment|basin|spatial|place)\b/i.test(
       `${crit.dimension} ${crit.includeRule} ${crit.excludeRule}`
     );
 
     if (isGeoCrit) {
+      // Do NOT relate inclusion criteria to unspecified geographic options or Global scope
+      if (!geoAssessment.isStrictGeographicScope || geoAssessment.detectedScale === 'unspecified') {
+        continue;
+      }
       totalInclusionCriteriaChecked++;
       if (geoAssessment.isEligible && geoAssessment.isGeographicConfirmed) {
         inclusionHits++;
@@ -333,7 +345,7 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
           `${crit.dimension}: ${geoAssessment.verdictLabel} (${geoAssessment.primaryPlaceLabel})`
         );
       } else if (!geoAssessment.isEligible) {
-        if (!violatedExclusions.some((v) => v.toLowerCase().includes('wrong study area'))) {
+        if (!violatedExclusions.some((v) => v.toLowerCase().includes('does not fulfill prisma protocol'))) {
           violatedExclusions.push(`${crit.dimension}: ${geoAssessment.interpretiveSummary}`);
         }
       }
@@ -449,15 +461,17 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
     }
   }
 
-  // 4. Check Active Framework Domain Alignment (PICOC / PICO / PECO / PCC / SPIDER / SPICE / PICOS / CIMO)
+  // 4. Check Active Framework & Protocol Configuration Alignment (PICOC/PICO/etc. + RQs + Scope + Methodology)
   const activeFramework = getFrameworkDefinition(project?.frameworkType);
   const frameworkDimensions = project
-    ? getActiveFrameworkFieldEntries(project).map((f) => ({ key: f.key, name: f.label, text: f.value }))
+    ? getActiveFrameworkFieldEntries(project)
+        .filter((f) => !isPlaceholderProtocolValue(f.value))
+        .map((f) => ({ key: f.key, name: f.label, text: f.value }))
     : [];
   let picocMatchedCount = 0;
   for (const dim of frameworkDimensions) {
     const isGeoDim = dim.key === 'context' || dim.key === 'setting';
-    if (isGeoDim && geoAssessment.isStrictGeographicScope) {
+    if (isGeoDim && geoAssessment.isStrictGeographicScope && geoAssessment.detectedScale !== 'unspecified') {
       if (geoAssessment.isEligible && geoAssessment.isGeographicConfirmed) {
         picocMatchedCount++;
         metInclusions.push(
@@ -466,15 +480,41 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
       }
       continue;
     }
+    if (isGeoDim && (!geoAssessment.isStrictGeographicScope || geoAssessment.detectedScale === 'unspecified')) {
+      // Evaluate only non-geographic protocol concepts if context/setting holds substantive terms
+      const ruleMatch = evaluateRuleWithPhraseInterconnection(dim.text, articleNormText, articleNormSentences);
+      if (ruleMatch.isMatched) {
+        picocMatchedCount++;
+        metInclusions.push(`${activeFramework.name} ${dim.name}: ${ruleMatch.reason}`);
+      }
+      continue;
+    }
     const ruleMatch = evaluateRuleWithPhraseInterconnection(dim.text, articleNormText, articleNormSentences);
     if (ruleMatch.isMatched) {
       picocMatchedCount++;
       metInclusions.push(`${activeFramework.name} ${dim.name}: ${ruleMatch.reason}`);
-    } else if (isGeoDim && geoAssessment.isEligible && geoAssessment.detectedScale !== 'unspecified') {
-      picocMatchedCount++;
-      metInclusions.push(
-        `${activeFramework.name} ${dim.name}: ${geoAssessment.detectedScaleLabel} (${geoAssessment.primaryPlaceLabel})`
-      );
+    }
+  }
+
+  // Also check Protocol Configuration signals: Research Questions, Scope, and Methodology Focus
+  let protocolMatchedCount = 0;
+  for (const rq of project?.researchQuestions || []) {
+    const rqText = `${rq.question || ''} ${rq.mainEvidenceToCollect || ''}`.trim();
+    if (isPlaceholderProtocolValue(rqText)) continue;
+    const rqMatch = evaluateRuleWithPhraseInterconnection(rqText, articleNormText, articleNormSentences);
+    if (rqMatch.isMatched) {
+      protocolMatchedCount++;
+      metInclusions.push(`Protocol ${rq.code || 'RQ'}: ${rqMatch.reason}`);
+    }
+  }
+  const protocolScopeFocus = [project?.methodologyFocus, project?.scope]
+    .filter((v) => !isPlaceholderProtocolValue(v) && !/^prisma\s+2020\s+systematic\s+review/i.test((v || '').trim()))
+    .join(' ');
+  if (protocolScopeFocus.trim()) {
+    const scopeMatch = evaluateRuleWithPhraseInterconnection(protocolScopeFocus, articleNormText, articleNormSentences);
+    if (scopeMatch.isMatched) {
+      protocolMatchedCount++;
+      metInclusions.push(`Protocol Scope & Methodology: ${scopeMatch.reason}`);
     }
   }
 
@@ -494,7 +534,7 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
       decision: 'exclude',
       confidenceScore: Math.min(97, 88 + violatedExclusions.length * 3),
       primaryReason: primaryViolation,
-      detailedExplanation: `Excluded by Eligibility Criteria: ${violatedExclusions.join('; ')}.`,
+      detailedExplanation: `Does not fulfill PRISMA protocol & eligibility criteria: ${violatedExclusions.join('; ')}.`,
       metInclusions,
       violatedExclusions,
       pageEvidence:
@@ -505,34 +545,7 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
                 pageNumber: 1,
                 section: 'Eligibility & Concept Screening',
                 exactQuote: (conceptAlignment.evidenceQuote || article.abstract || article.title).slice(0, 170),
-                relevance: `Violated exclusion criterion: ${primaryViolation}`,
-              },
-            ],
-      operationalLatencyFound: hasLatency,
-      geographicAssessment: geoAssessment,
-      conceptAlignment,
-    };
-  }
-
-  // Strict Geographic Confirmation Guard: if protocol targets a specific country/region (e.g. Ethiopia),
-  // never auto-include an article whose study location is completely unspecified in screened text.
-  if (geoAssessment.isStrictGeographicScope && !geoAssessment.isGeographicConfirmed) {
-    return {
-      decision: 'uncertain',
-      confidenceScore: 70,
-      primaryReason: `Study Area Unspecified: Protocol requires "${geoAssessment.targetTerms.slice(0, 3).join(', ') || project.geographicEligibility}" — verify study location in full text before including.`,
-      detailedExplanation: geoAssessment.interpretiveSummary,
-      metInclusions,
-      violatedExclusions: [],
-      pageEvidence:
-        geoEvidenceItems.length > 0
-          ? geoEvidenceItems
-          : [
-              {
-                pageNumber: 1,
-                section: 'Geographic Verification Needed',
-                exactQuote: (article.abstract || article.title).slice(0, 150),
-                relevance: geoAssessment.interpretiveSummary,
+                relevance: `Violated PRISMA protocol criterion: ${primaryViolation}`,
               },
             ],
       operationalLatencyFound: hasLatency,
@@ -547,9 +560,13 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
   const lacksMethodologyOrValidation =
     conceptAlignment.caseAnchorMatched &&
     conceptAlignment.pillarsMatchedCount < 2 &&
-    Boolean(project.methodologyFocus || project.picoc?.intervention || project.picoc?.outcome);
+    Boolean(
+      (!isPlaceholderProtocolValue(project.methodologyFocus) && project.methodologyFocus) ||
+        (!isPlaceholderProtocolValue(project.picoc?.intervention) && project.picoc?.intervention) ||
+        (!isPlaceholderProtocolValue(project.picoc?.outcome) && project.picoc?.outcome)
+    );
 
-  if (lacksMethodologyOrValidation && inclusionHits === 0) {
+  if (lacksMethodologyOrValidation && inclusionHits === 0 && picocMatchedCount === 0 && protocolMatchedCount === 0) {
     return {
       decision: 'uncertain',
       confidenceScore: 71,
@@ -564,13 +581,16 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
     };
   }
 
-  if ((inclusionHits >= 1 && (criteriaRatio >= 0.35 || picocMatchedCount >= 1)) || (totalInclusionCriteriaChecked === 0 && picocMatchedCount >= 1)) {
-    const confidence = Math.min(97, Math.round(78 + criteriaRatio * 10 + picocMatchedCount * 3 + conceptAlignment.pillarsMatchedCount * 2));
+  if (
+    (inclusionHits >= 1 && (criteriaRatio >= 0.35 || picocMatchedCount >= 1 || protocolMatchedCount >= 1)) ||
+    (totalInclusionCriteriaChecked === 0 && (picocMatchedCount >= 1 || protocolMatchedCount >= 1 || conceptAlignment.pillarsMatchedCount >= 2))
+  ) {
+    const confidence = Math.min(97, Math.round(78 + criteriaRatio * 10 + picocMatchedCount * 3 + protocolMatchedCount * 2 + conceptAlignment.pillarsMatchedCount * 2));
     return {
       decision: 'include',
       confidenceScore: confidence,
-      primaryReason: `Meets Eligibility Criteria (${inclusionHits}/${Math.max(totalInclusionCriteriaChecked, 1)} rules · ${picocMatchedCount}/${Math.max(frameworkDimensions.length, 1)} ${activeFramework.name} · ${conceptAlignment.pillarsMatchedCount}/4 concept pillars).`,
-      detailedExplanation: `Article satisfies inclusion criteria (${metInclusions.slice(0, 4).join(' | ')}) with zero exclusion violations.`,
+      primaryReason: `Fulfills Protocol & Framework Criteria (${inclusionHits}/${Math.max(totalInclusionCriteriaChecked, 1)} rules · ${picocMatchedCount}/${Math.max(frameworkDimensions.length, 1)} ${activeFramework.name} · ${protocolMatchedCount} protocol signals · ${conceptAlignment.pillarsMatchedCount}/4 concept pillars).`,
+      detailedExplanation: `Article satisfies Protocol & Framework eligibility criteria (${metInclusions.slice(0, 4).join(' | ')}) with zero exclusion violations.`,
       metInclusions,
       violatedExclusions: [],
       pageEvidence:
@@ -591,14 +611,17 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
   }
 
   // Ambiguous or minimal-metadata local files (e.g. filename-only PDFs awaiting abstract/full-text)
-  if (!hasRichText || (totalInclusionCriteriaChecked > 0 && inclusionHits === 0 && picocMatchedCount === 0)) {
-    const hasCriteriaConfigured = totalInclusionCriteriaChecked > 0 || frameworkDimensions.some((d) => extractCriterionTerms(d.text).length > 0);
+  if (!hasRichText || (totalInclusionCriteriaChecked > 0 && inclusionHits === 0 && picocMatchedCount === 0 && protocolMatchedCount === 0)) {
+    const hasCriteriaConfigured =
+      totalInclusionCriteriaChecked > 0 ||
+      frameworkDimensions.some((d) => extractCriterionTerms(d.text).length > 0) ||
+      (project?.researchQuestions || []).length > 0;
     if (hasCriteriaConfigured) {
       return {
         decision: 'uncertain',
         confidenceScore: 68,
-        primaryReason: 'Insufficient interconnected phrase overlap or filename-only record — marked UNCERTAIN for full-text eligibility verification.',
-        detailedExplanation: `Review Eligibility Criteria (${totalInclusionCriteriaChecked} rules) did not find explicit phrase confirmation in available title/abstract text. Open Screening Workbench to inspect full text against inclusion rules.`,
+        primaryReason: 'Insufficient interconnected Protocol & Framework phrase overlap or filename-only record — marked UNCERTAIN for full-text eligibility verification.',
+        detailedExplanation: `Review Protocol & Framework criteria (${totalInclusionCriteriaChecked} rules, ${frameworkDimensions.length} framework dimensions) did not find explicit phrase confirmation in available title/abstract text. Open Screening Workbench to inspect full text against inclusion rules.`,
         metInclusions,
         violatedExclusions: [],
         pageEvidence: [
@@ -637,12 +660,33 @@ export function evaluateArticleClient(article: Article, project: ReviewProject):
   };
 }
 
+function workspaceFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const extraHeaders: Record<string, string> = {};
+  if (init.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        extraHeaders[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [k, v] of init.headers) {
+        extraHeaders[k] = v;
+      }
+    } else {
+      Object.assign(extraHeaders, init.headers as Record<string, string>);
+    }
+  }
+  return fetch(url, {
+    ...init,
+    headers: getWorkspaceRequestHeaders(extraHeaders),
+  });
+}
+
 export const apiService = {
   // -------------------------------------------------------------
   // Isolated Sub-Library Database Folder APIs (Folder per Review Title)
   // -------------------------------------------------------------
   async fetchProjects(): Promise<ReviewProject[]> {
-    const res = await fetch('/api/projects');
+    const res = await workspaceFetch('/api/projects');
     if (!res.ok) {
       throw new Error(`Failed to fetch review folders (${res.status})`);
     }
@@ -653,7 +697,7 @@ export const apiService = {
   async fetchProjectArticlesPartition(
     projectId: string
   ): Promise<{ projectId: string; databaseFolderPath: string; partitionDbFile: string; articles: Article[] }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/articles`);
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/articles`);
     if (!res.ok) {
       throw new Error(`Failed to load partitioned library (${res.status})`);
     }
@@ -661,7 +705,7 @@ export const apiService = {
   },
 
   async createProjectFolder(project: ReviewProject): Promise<ReviewProject> {
-    const res = await fetch('/api/projects', {
+    const res = await workspaceFetch('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project }),
@@ -675,7 +719,7 @@ export const apiService = {
   },
 
   async updateProjectFolder(project: ReviewProject): Promise<ReviewProject> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(project.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project }),
@@ -698,7 +742,7 @@ export const apiService = {
       revisions: ProtocolVaultRevision[];
     };
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/protocol-vault`);
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/protocol-vault`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Failed to load protocol vault (${res.status})`);
@@ -725,7 +769,7 @@ export const apiService = {
       revisions: ProtocolVaultRevision[];
     };
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/protocol-vault`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/protocol-vault`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -757,7 +801,7 @@ export const apiService = {
       revisions: ProtocolVaultRevision[];
     };
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/protocol-vault/restore`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/protocol-vault/restore`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -779,7 +823,7 @@ export const apiService = {
     databaseFolderPath: string;
     updatedAt?: string;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/folder-name`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/folder-name`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ folderName }),
@@ -796,7 +840,7 @@ export const apiService = {
     articles: Article[],
     sourceFileNames?: string[]
   ): Promise<{ totalInSubLibrary: number; databaseFolderPath?: string }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/articles/bulk`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/articles/bulk`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ articles, sourceFileNames }),
@@ -811,7 +855,7 @@ export const apiService = {
     projectId: string,
     articles: Article[]
   ): Promise<{ success: boolean; totalInSubLibrary: number; savedAt?: string; databaseFolderPath?: string }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/articles`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/articles`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ articles }),
@@ -838,7 +882,7 @@ export const apiService = {
     savedAt?: string;
     databaseFolderPath?: string;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/articles/bulk-remove`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/articles/bulk-remove`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -853,7 +897,7 @@ export const apiService = {
   async fetchOnlineSearchSessions(
     projectId: string
   ): Promise<{ projectId: string; sessions: OnlineSearchSession[] }> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/online-search-sessions`
     );
     if (!res.ok) {
@@ -871,7 +915,7 @@ export const apiService = {
     session: OnlineSearchSession;
     sessions: OnlineSearchSession[];
   }> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/online-search-sessions`,
       {
         method: 'POST',
@@ -896,7 +940,7 @@ export const apiService = {
     removedCount: number;
     sessions: OnlineSearchSession[];
   }> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/online-search-sessions/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' }
     );
@@ -915,7 +959,7 @@ export const apiService = {
     removedCount: number;
     sessions: OnlineSearchSession[];
   }> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/online-search-sessions`,
       { method: 'DELETE' }
     );
@@ -946,7 +990,7 @@ export const apiService = {
     importSummary: OnlineRetrievalImportEvent;
     counters: SixSearchCounters;
   }> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/articles/import-retrieved`,
       {
         method: 'POST',
@@ -962,7 +1006,7 @@ export const apiService = {
   },
 
   async deleteProjectFolder(projectId: string): Promise<{ success: boolean; deletedFolderPath?: string }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}`, {
       method: 'DELETE',
     });
     if (!res.ok) {
@@ -975,7 +1019,7 @@ export const apiService = {
   // Reliable DOI lookup via backend / Crossref
   async lookupDoi(doi: string): Promise<CrossrefResult> {
     const cleanDoi = doi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').trim();
-    const res = await fetch(`/api/crossref/lookup?doi=${encodeURIComponent(cleanDoi)}`);
+    const res = await workspaceFetch(`/api/crossref/lookup?doi=${encodeURIComponent(cleanDoi)}`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Failed to fetch DOI metadata (${res.status})`);
@@ -985,7 +1029,7 @@ export const apiService = {
 
   // Search Crossref by keywords / title
   async searchCrossref(query: string, rows: number = 8): Promise<CrossrefResult[]> {
-    const res = await fetch(`/api/crossref/search?query=${encodeURIComponent(query)}&rows=${rows}`);
+    const res = await workspaceFetch(`/api/crossref/search?query=${encodeURIComponent(query)}&rows=${rows}`);
     if (!res.ok) {
       throw new Error(`Failed to search Crossref (${res.status})`);
     }
@@ -1000,7 +1044,7 @@ export const apiService = {
     rows: number = 15,
     searchBy: string = 'all_fields'
   ): Promise<any[]> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/online/search?query=${encodeURIComponent(query)}&database=${encodeURIComponent(
         database
       )}&searchBy=${encodeURIComponent(searchBy)}&rows=${rows}`
@@ -1052,7 +1096,7 @@ export const apiService = {
     const customParam = customDatabase.trim()
       ? `&customDatabase=${encodeURIComponent(customDatabase.trim())}`
       : '';
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/online/search?query=${encodeURIComponent(query)}&database=${encodeURIComponent(
         database
       )}&searchBy=${encodeURIComponent(searchBy)}&rows=${rows}&offset=${offset}&fetchAll=${fetchAll}&broadWebSearch=${broadWebSearch}&includeRelated=${includeRelated}&preserveCrossDbDuplicates=${preserveCrossDbDuplicates}${customParam}`
@@ -1079,7 +1123,7 @@ export const apiService = {
     pages?: { pageNumber: number; content: string }[];
     reason?: string;
   }> {
-    const res = await fetch('/api/online/fetch-fulltext', {
+    const res = await workspaceFetch('/api/online/fetch-fulltext', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -1105,7 +1149,7 @@ export const apiService = {
     articleId: string,
     file: File
   ): Promise<{ success: boolean; article?: Article; pdfStorage?: Article['pdfStorage'] }> {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}/pdf-upload`,
       {
         method: 'POST',
@@ -1142,7 +1186,7 @@ export const apiService = {
     fetchRemoteIfMissing = true
   ): Promise<{ ok: boolean; filename: string; fileSize: number; error?: string; status?: string }> {
     const url = this.getArticleOriginalPdfUrl(projectId, articleId, { fetchRemote: fetchRemoteIfMissing });
-    const res = await fetch(url);
+    const res = await workspaceFetch(url);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       return {
@@ -1188,7 +1232,7 @@ export const apiService = {
     readyFiles: Array<{ articleId: string; title: string; originalFilename: string; fileSize: number; fileHash: string }>;
     failedFiles: Array<{ articleId: string; title: string; originalFilename: string; status: string; reason: string }>;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/pdfs/export-summary`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/pdfs/export-summary`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ articleIds, fetchRemoteIfMissing }),
@@ -1226,7 +1270,7 @@ export const apiService = {
     }>;
     error?: string;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/pdfs/export-zip`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/pdfs/export-zip`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1289,7 +1333,7 @@ export const apiService = {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch('/api/metadata/enrich', {
+      const res = await workspaceFetch('/api/metadata/enrich', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -1308,7 +1352,7 @@ export const apiService = {
   // AI Scoping and PICOC specification generator
   async generatePicocSpec(topic: string, discipline: string, extraNotes?: string) {
     try {
-      const res = await fetch('/api/ai/picoc', {
+      const res = await workspaceFetch('/api/ai/picoc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ topic, discipline, extraNotes }),
@@ -1364,7 +1408,7 @@ export const apiService = {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 6000);
 
-      const res = await fetch('/api/ai/screen', {
+      const res = await workspaceFetch('/api/ai/screen', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1380,6 +1424,7 @@ export const apiService = {
             frameworkType: project.frameworkType,
             frameworkFields: project.frameworkFields,
             picoc: project.picoc,
+            researchQuestions: project.researchQuestions,
             inclusionCriteria: project.inclusionCriteria,
             exclusionReasons: project.standardExclusionReasons,
           },
@@ -1392,14 +1437,18 @@ export const apiService = {
       if (res.ok) {
         const data = await res.json();
         if (data && data.decision) {
-          // Enforce hard deterministic geographic, year & core case mismatch guardrails on cloud AI verdicts
-          if (!geoAssessment.isEligible || deterministicEval.decision === 'exclude') {
+          // Enforce hard deterministic protocol boundary, year & core case mismatch guardrails on cloud AI verdicts
+          const strictGeoViolation =
+            geoAssessment.isStrictGeographicScope &&
+            geoAssessment.detectedScale !== 'unspecified' &&
+            !geoAssessment.isEligible;
+          if (strictGeoViolation || deterministicEval.decision === 'exclude') {
             return {
               ...data,
               decision: 'exclude',
               confidenceScore: Math.max(data.confidenceScore || 90, deterministicEval.confidenceScore),
-              primaryReason: !geoAssessment.isEligible
-                ? `Wrong Study Area (${geoAssessment.detectedScaleLabel}): ${geoAssessment.interpretiveSummary}`
+              primaryReason: strictGeoViolation
+                ? `Does Not Fulfill PRISMA Protocol (${geoAssessment.detectedScaleLabel}): ${geoAssessment.interpretiveSummary}`
                 : deterministicEval.primaryReason,
               violatedExclusions: Array.from(
                 new Set([...(deterministicEval.violatedExclusions || []), ...(data.violatedExclusions || [])])
@@ -1408,15 +1457,6 @@ export const apiService = {
                 (deterministicEval.pageEvidence || []).length > 0
                   ? deterministicEval.pageEvidence
                   : data.pageEvidence || [],
-              geographicAssessment: geoAssessment,
-              conceptAlignment,
-            };
-          }
-          if (geoAssessment.isStrictGeographicScope && !geoAssessment.isGeographicConfirmed && data.decision === 'include') {
-            return {
-              ...data,
-              decision: 'uncertain',
-              primaryReason: `Study Area Unspecified: Protocol restricts study location (${project.geographicEligibility || geoAssessment.targetTerms.join(', ')}); verify location in full text.`,
               geographicAssessment: geoAssessment,
               conceptAlignment,
             };
@@ -1543,7 +1583,7 @@ export const apiService = {
     consistencyReport: ScreeningConsistencyReport;
     interruptedCheckpoint: { runId: string; processedIds: string[]; mode: string; timestamp: string } | null;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/screening/state`);
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/screening/state`);
     if (!res.ok) {
       throw new Error(`Failed to fetch screening state (${res.status})`);
     }
@@ -1570,7 +1610,7 @@ export const apiService = {
     workbenchState: WorkbenchState;
     consistencyReport: ScreeningConsistencyReport;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/screening/batch-run`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/screening/batch-run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -1600,7 +1640,7 @@ export const apiService = {
     workbenchState: WorkbenchState;
     consistencyReport: ScreeningConsistencyReport;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/screening/manual-decision`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/screening/manual-decision`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -1624,7 +1664,7 @@ export const apiService = {
     workbenchState: WorkbenchState;
     consistencyReport: ScreeningConsistencyReport;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/screening/reconcile`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/screening/reconcile`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(options || {}),
@@ -1652,7 +1692,7 @@ export const apiService = {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 16000);
 
-      const res = await fetch('/api/ai/appraise', {
+      const res = await workspaceFetch('/api/ai/appraise', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ article, projectContext }),
@@ -1733,7 +1773,7 @@ export const apiService = {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 30000);
 
-      const res = await fetch('/api/ai/appraise-batch', {
+      const res = await workspaceFetch('/api/ai/appraise-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ articles, projectContext }),
@@ -1779,7 +1819,7 @@ export const apiService = {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-      const res = await fetch('/api/ai/synthesize', {
+      const res = await workspaceFetch('/api/ai/synthesize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1889,7 +1929,7 @@ export const apiService = {
   // NotebookLM-style audio overview podcast dialogue generator
   async generatePodcastScript(project: ReviewProject, includedArticles?: Article[]) {
     try {
-      const res = await fetch('/api/ai/podcast-script', {
+      const res = await workspaceFetch('/api/ai/podcast-script', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project, includedArticles }),
@@ -1928,7 +1968,7 @@ export const apiService = {
   // Grounded Q&A Assistant across evidence base
   async askBriefingQa(question: string, project: ReviewProject, includedArticles?: Article[]) {
     try {
-      const res = await fetch('/api/ai/briefing-qa', {
+      const res = await workspaceFetch('/api/ai/briefing-qa', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question, project, includedArticles }),
@@ -1951,7 +1991,7 @@ export const apiService = {
     workbenchState: WorkbenchState,
     replace: boolean = false
   ): Promise<{ success: boolean; workbenchState: WorkbenchState; savedAt: string; databaseFolderPath?: string }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/workbench-state`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/workbench-state`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workbenchState, replace }),
@@ -1981,7 +2021,7 @@ export const apiService = {
     savedAt: string;
     databaseFolderPath?: string;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/workbench-reset`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/workbench-reset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -2014,7 +2054,7 @@ export const apiService = {
     }>;
     workbenchState?: WorkbenchState;
   }> {
-    const res = await fetch('/api/ai/rescan-qa', {
+    const res = await workspaceFetch('/api/ai/rescan-qa', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2062,7 +2102,7 @@ export const apiService = {
     auditLog: any[];
     migrations: any[];
   }> {
-    const res = await fetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/state`);
+    const res = await workspaceFetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/state`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err?.error || `Failed to load quantitative synthesis state (${res.status})`);
@@ -2078,7 +2118,7 @@ export const apiService = {
     records?: Partial<QuantStudyExtractionRecord>[];
     actor?: string;
   }): Promise<QuantAnalysisResponse> {
-    const res = await fetch(`/api/quant-synthesis/${encodeURIComponent(params.projectId)}/analyze`, {
+    const res = await workspaceFetch(`/api/quant-synthesis/${encodeURIComponent(params.projectId)}/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2109,7 +2149,7 @@ export const apiService = {
     record: Partial<QuantStudyExtractionRecord>,
     actor = 'researcher'
   ): Promise<{ success: boolean; records: QuantStudyExtractionRecord[] }> {
-    const res = await fetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/records`, {
+    const res = await workspaceFetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/records`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ record, actor }),
@@ -2126,7 +2166,7 @@ export const apiService = {
     records: Partial<QuantStudyExtractionRecord>[],
     actor = 'researcher'
   ): Promise<{ success: boolean; importedCount: number; records: QuantStudyExtractionRecord[] }> {
-    const res = await fetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/import-dataset`, {
+    const res = await workspaceFetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/import-dataset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ records, actor }),
@@ -2145,7 +2185,7 @@ export const apiService = {
     auditLog: any[];
     migrations: any[];
   }> {
-    const res = await fetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/audit`);
+    const res = await workspaceFetch(`/api/quant-synthesis/${encodeURIComponent(projectId)}/audit`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err?.error || `Failed to load quantitative audit trail (${res.status})`);
@@ -2288,7 +2328,7 @@ export const apiService = {
     amendments: ProtocolAmendmentRecord[];
     auditLog: any[];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(projectId)}`);
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(projectId)}`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err?.error || `Failed to load protocol state (${res.status})`);
@@ -2314,7 +2354,7 @@ export const apiService = {
     versions: ProtocolVersionSnapshot[];
     amendments: ProtocolAmendmentRecord[];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(params.projectId)}/generate-step`, {
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(params.projectId)}/generate-step`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
@@ -2337,7 +2377,7 @@ export const apiService = {
     validationSummary: SystematicReviewProtocol['validationSummary'];
     downstreamImpactWarning: SystematicReviewProtocol['downstreamImpactWarning'];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(projectId)}/validate`, {
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(projectId)}/validate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ protocol, articles }),
@@ -2367,7 +2407,7 @@ export const apiService = {
     amendments: ProtocolAmendmentRecord[];
     auditLog: any[];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(projectId)}/save`, {
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(projectId)}/save`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ protocol, articles, actor, amendmentInfo }),
@@ -2391,7 +2431,7 @@ export const apiService = {
     versions: ProtocolVersionSnapshot[];
     amendments: ProtocolAmendmentRecord[];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(projectId)}/approve`, {
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(projectId)}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ protocol, articles, actor, changeSummary }),
@@ -2413,7 +2453,7 @@ export const apiService = {
     versions: ProtocolVersionSnapshot[];
     amendments: ProtocolAmendmentRecord[];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(projectId)}/restore-version`, {
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(projectId)}/restore-version`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ versionId, actor }),
@@ -2436,7 +2476,7 @@ export const apiService = {
     versions: ProtocolVersionSnapshot[];
     amendments: ProtocolAmendmentRecord[];
   }> {
-    const res = await fetch(`/api/protocols/${encodeURIComponent(projectId)}/activate`, {
+    const res = await workspaceFetch(`/api/protocols/${encodeURIComponent(projectId)}/activate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ protocol, actor }),
@@ -2462,7 +2502,7 @@ export const apiService = {
     preview: RecoveryPreviewSummary;
     deliverables: RecoveryDeliverableBundle;
   }> {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/state`);
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/state`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err?.error || `Failed to load recovery state (${res.status})`);
@@ -2475,7 +2515,7 @@ export const apiService = {
     reason = 'Manual pre-reconciliation project snapshot',
     createdBy = 'Researcher'
   ) {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/backup`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/backup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason, createdBy }),
@@ -2498,7 +2538,7 @@ export const apiService = {
   },
 
   async rollbackRecoveryBackup(projectId: string, backupId: string, actor = 'Researcher') {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/rollback`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/rollback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ backupId, actor }),
@@ -2554,7 +2594,7 @@ export const apiService = {
       }
     }
 
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/stage-export`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/stage-export`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2590,7 +2630,7 @@ export const apiService = {
     searchBatchId?: string;
     searchDate?: string;
   }) {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(params.projectId)}/recovery/stage-batch/${encodeURIComponent(params.batchId)}`,
       {
         method: 'PATCH',
@@ -2620,7 +2660,7 @@ export const apiService = {
   },
 
   async deleteRecoveryStagedBatch(projectId: string, batchId: string) {
-    const res = await fetch(
+    const res = await workspaceFetch(
       `/api/projects/${encodeURIComponent(projectId)}/recovery/stage-batch/${encodeURIComponent(batchId)}`,
       { method: 'DELETE' }
     );
@@ -2642,7 +2682,7 @@ export const apiService = {
   },
 
   async computeRecoveryPreview(projectId: string, historicalLog?: PrismaHistoricalLog) {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/preview`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ historicalLog }),
@@ -2665,7 +2705,7 @@ export const apiService = {
   },
 
   async saveRecoveryPrismaLog(projectId: string, historicalLog: PrismaHistoricalLog) {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/prisma-log`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/prisma-log`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ historicalLog }),
@@ -2688,7 +2728,7 @@ export const apiService = {
   },
 
   async applyRecoveryReconciliation(projectId: string, approval: RecoveryApprovalPayload) {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/apply`, {
+    const res = await workspaceFetch(`/api/projects/${encodeURIComponent(projectId)}/recovery/apply`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(approval),

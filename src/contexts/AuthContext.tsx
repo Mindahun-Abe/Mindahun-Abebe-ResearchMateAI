@@ -13,6 +13,7 @@ import {
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db, googleAuthProvider, handleFirestoreError, OperationType } from '../lib/firebase';
 import { PlanPricingSchedule, PricingTenureStage, UserTenureSummary } from '../utils/pricingSchedule';
+import { setActiveWorkspaceAuth } from '../utils/workspaceScope';
 
 export interface AccountPlan {
   code: string;
@@ -239,16 +240,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
       if (firebaseUser) {
         try {
           const token = await firebaseUser.getIdToken();
+          setActiveWorkspaceAuth({ uid: firebaseUser.uid, token });
+          setUser(firebaseUser);
           setIdToken(token);
           await syncUserProfiles(firebaseUser, token, true);
         } catch (err: any) {
           console.warn('Auth token sync warning:', err?.message);
+          setActiveWorkspaceAuth({ uid: firebaseUser.uid, token: null });
+          setUser(firebaseUser);
         }
       } else {
+        setActiveWorkspaceAuth({ uid: null, token: null });
+        setUser(null);
         setIdToken(null);
         setAccountOverview(null);
       }
@@ -279,6 +285,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       const token = await cred.user.getIdToken();
+      setActiveWorkspaceAuth({ uid: cred.user.uid, token });
       setIdToken(token);
       await fetchAccountOverviewWithToken(token);
     } catch (err: any) {
@@ -291,6 +298,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
       const token = await cred.user.getIdToken();
+      setActiveWorkspaceAuth({ uid: cred.user.uid, token });
       setIdToken(token);
       await fetchAccountOverviewWithToken(token);
       return true;
@@ -315,6 +323,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await sendEmailVerification(cred.user);
       } catch {}
       const token = await cred.user.getIdToken();
+      setActiveWorkspaceAuth({ uid: cred.user.uid, token });
       setIdToken(token);
       await fetchAccountOverviewWithToken(token);
       return true;
@@ -349,6 +358,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async () => {
     setAuthError('');
+    setActiveWorkspaceAuth({ uid: null, token: null });
     await signOut(auth);
     setIdToken(null);
     setAccountOverview(null);
@@ -357,6 +367,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshToken = async (): Promise<string | null> => {
     if (!auth.currentUser) return null;
     const token = await auth.currentUser.getIdToken(true);
+    setActiveWorkspaceAuth({ uid: auth.currentUser.uid, token });
     setIdToken(token);
     return token;
   };

@@ -58,6 +58,7 @@ import {
   mergeScreeningInsightsIntoExtractedData,
 } from './services/apiService';
 import { parseLocalDataFilesWithOriginals } from './utils/localFileImporter';
+import { buildStrictDuplicateKey } from './utils/strictDuplicateMatcher';
 import {
   appendLocalProtocolRevision,
   computeProtocolFingerprint,
@@ -67,6 +68,11 @@ import {
   saveProjectProtocolToVault,
 } from './utils/protocolVault';
 import { applyManualScreeningDecision } from './utils/deterministicScreeningEngine';
+import {
+  getDeviceInstallWorkspaceId,
+  scopedStorageKey,
+  setActiveWorkspaceAuth,
+} from './utils/workspaceScope';
 
 type SurfaceView = 'workbench' | 'website' | 'billing' | 'admin';
 
@@ -82,7 +88,13 @@ function parseHashSurface(): { view: SurfaceView; section: 'overview' | 'pricing
 }
 
 export default function App() {
-  const { user, idToken, refreshAccountOverview } = useAuth();
+  const { user, idToken, loading: authLoading, refreshAccountOverview } = useAuth();
+  const activeScopeKey = useMemo(
+    () => (user?.uid ? `user:${user.uid}` : `device:${getDeviceInstallWorkspaceId()}`),
+    [user?.uid]
+  );
+  const lastLoadedScopeRef = useRef<string>('');
+  const lastLoadedSessionRef = useRef<string>('');
   const initialHash = parseHashSurface();
   const [surfaceView, setSurfaceView] = useState<SurfaceView>(initialHash.view);
   const [websiteSection, setWebsiteSection] = useState<'overview' | 'pricing' | 'support' | 'legal'>(
@@ -112,13 +124,14 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (authLoading || lastLoadedScopeRef.current !== activeScopeKey) return;
     saveWorkspaceUiState({
       currentProjectId,
       currentTab,
       selectedArticleId,
       deviceMode,
     });
-  }, [currentProjectId, currentTab, selectedArticleId, deviceMode]);
+  }, [authLoading, activeScopeKey, currentProjectId, currentTab, selectedArticleId, deviceMode]);
 
   // Modal states
   const [isCrossrefOpen, setIsCrossrefOpen] = useState<boolean>(false);
@@ -346,176 +359,193 @@ export default function App() {
   };
 
   useEffect(() => {
-    let active = true;
-    const savedUi = loadWorkspaceUiState();
+    if (authLoading) return;
+
+    setActiveWorkspaceAuth({ uid: user?.uid || null, token: idToken });
+    const sessionKey = user?.uid
+      ? `user:${user.uid}:${idToken ? idToken.slice(-12) : 'notok'}`
+      : activeScopeKey;
+
+    if (lastLoadedSessionRef.current === sessionKey) return;
+    lastLoadedSessionRef.current = sessionKey;
+
+    if (lastLoadedScopeRef.current !== activeScopeKey) {
+      workbenchDebounceRef.current.forEach((timer) => clearTimeout(timer));
+      workbenchDebounceRef.current.clear();
+      pendingWorkbenchPayloadsRef.current.clear();
+      projectDebounceRef.current.forEach((timer) => clearTimeout(timer));
+      projectDebounceRef.current.clear();
+      pendingProjectPayloadsRef.current.clear();
+
+      setProjects([]);
+      projectsRef.current = [];
+      setCurrentProjectId('');
+      setSelectedArticleId('');
+      setLoadError('');
+      setPendingOps(loadOfflineQueue());
+      const scopedUi = loadWorkspaceUiState();
+      setCurrentTab(scopedUi.currentTab || 'dashboard');
+      setDeviceMode(scopedUi.deviceMode === 'mobile' ? 'mobile' : 'desktop');
+    }
+
+    let cancelled = false;
     setIsLoadingProjects(true);
     setLoadError('');
-    apiService
-      .fetchProjects()
-      .then(async (serverProjects) => {
-        if (!active) return;
-        const list = Array.isArray(serverProjects) ? serverProjects : [];
-        const localCached = loadCachedOfflineProjects();
-        const merged = mergeProjectsPreservingData(list, localCached);
+    const savedUi = loadWorkspaceUiState();
 
-        // If local cache or protocol vault recovered missing projects or richer protocol fields, persist metadata only.
-        // NEVER overwrite server disk articles.json with cached articles (prevents resurrecting deleted files on refresh).
-        const serverById = new Map(list.map((p) => [p.id, p]));
-        for (const mProj of merged) {
-          const sProj = serverById.get(mProj.id);
-          const protocolChanged =
-            sProj &&
-            computeProtocolFingerprint(extractProtocolSnapshot(mProj)) !==
-              computeProtocolFingerprint(extractProtocolSnapshot(sProj));
-          if (!sProj) {
-            apiService.createProjectFolder(mProj).catch(() => {});
-          } else if (protocolChanged) {
-            apiService.updateProjectFolder(mProj).catch(() => {});
-            apiService
-              .saveProtocolVault(mProj.id, {
-                snapshot: extractProtocolSnapshot(mProj),
-                reason: 'Recovered protocol & framework state on startup',
-                source: 'recovery',
-                allowReplace: true,
-              })
-              .catch(() => {});
+    (async () => {
+      try {
+        const [serverProjects, cloudList] = await Promise.all([
+          apiService.fetchProjects().catch(() => null),
+          user?.uid && idToken
+            ? fetchCloudProjectsWithPayloads(idToken).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+
+        const localCached = loadCachedOfflineProjects();
+        const hasServer = Array.isArray(serverProjects);
+        const serverList = hasServer ? serverProjects : [];
+
+        if (user?.uid && idToken) {
+          setSyncStatus('Synchronizing');
+          const cloudArr = Array.isArray(cloudList) ? cloudList : [];
+          const merged = mergeProjectsPreservingData(serverList, localCached, cloudArr);
+
+          const serverById = new Map(serverList.map((p) => [p.id, p]));
+          const cloudById = new Map(cloudArr.map((c) => [c.id, c]));
+
+          for (const mProj of merged) {
+            const sProj = serverById.get(mProj.id);
+            const protocolChanged =
+              sProj &&
+              computeProtocolFingerprint(extractProtocolSnapshot(mProj)) !==
+                computeProtocolFingerprint(extractProtocolSnapshot(sProj));
+            if (!sProj) {
+              apiService.createProjectFolder(mProj).catch(() => {});
+            } else if (protocolChanged) {
+              apiService.updateProjectFolder(mProj).catch(() => {});
+              apiService
+                .saveProtocolVault(mProj.id, {
+                  snapshot: extractProtocolSnapshot(mProj),
+                  reason: 'Reconciled protocol & framework across cloud/local sync',
+                  source: 'sync',
+                  allowReplace: true,
+                })
+                .catch(() => {});
+            }
+          }
+
+          setProjects(merged);
+          cacheProjectsOffline(merged);
+          if (merged.length > 0) {
+            const resolvedActive =
+              merged.find((p) => p.id === savedUi.currentProjectId) || merged[0];
+            setCurrentProjectId(resolvedActive.id);
+            const validArt =
+              savedUi.selectedArticleId &&
+              resolvedActive.articles.some((a) => a.id === savedUi.selectedArticleId)
+                ? savedUi.selectedArticleId
+                : resolvedActive.articles[0]?.id || '';
+            setSelectedArticleId(validArt);
+          } else {
+            setCurrentProjectId('');
+            setSelectedArticleId('');
+          }
+
+          const flushed = await flushOfflineSyncQueue({
+            token: idToken,
+            uid: user.uid,
+            emailVerified: user.emailVerified,
+            projects: merged,
+          });
+          if (!cancelled) setPendingOps(flushed.remaining);
+
+          for (const proj of merged) {
+            const cloudCounterpart = cloudById.get(proj.id);
+            const localHasFewerArticlesThanCloud =
+              Boolean(cloudCounterpart) &&
+              (proj.articles?.length || 0) < (cloudCounterpart?.articles?.length || 0);
+            if (!cloudById.has(proj.id) || localHasFewerArticlesThanCloud) {
+              await syncProjectToCloudBackend({
+                token: idToken,
+                uid: user.uid,
+                emailVerified: user.emailVerified,
+                project: proj,
+              }).catch(() => {});
+            }
+          }
+          if (!cancelled) {
+            setSyncStatus(
+              !navigator.onLine ? 'Offline' : flushed.remaining.length === 0 ? 'Synced' : 'Sync Failed'
+            );
+          }
+        } else {
+          // Guest / new device workspace scope (strictly isolated per-device; starts empty on new device)
+          const merged = hasServer
+            ? mergeProjectsPreservingData(serverList, localCached)
+            : localCached;
+
+          if (hasServer) {
+            const serverById = new Map(serverList.map((p) => [p.id, p]));
+            for (const mProj of merged) {
+              const sProj = serverById.get(mProj.id);
+              const protocolChanged =
+                sProj &&
+                computeProtocolFingerprint(extractProtocolSnapshot(mProj)) !==
+                  computeProtocolFingerprint(extractProtocolSnapshot(sProj));
+              if (!sProj) {
+                apiService.createProjectFolder(mProj).catch(() => {});
+              } else if (protocolChanged) {
+                apiService.updateProjectFolder(mProj).catch(() => {});
+                apiService
+                  .saveProtocolVault(mProj.id, {
+                    snapshot: extractProtocolSnapshot(mProj),
+                    reason: 'Recovered protocol & framework state on startup',
+                    source: 'recovery',
+                    allowReplace: true,
+                  })
+                  .catch(() => {});
+              }
+            }
+          } else if (localCached.length > 0) {
+            setSyncStatus('Offline');
+          }
+
+          setProjects(merged);
+          cacheProjectsOffline(merged);
+          if (merged.length > 0) {
+            const resolvedActive =
+              merged.find((p) => p.id === savedUi.currentProjectId) || merged[0];
+            setCurrentProjectId(resolvedActive.id);
+            const validArt =
+              savedUi.selectedArticleId &&
+              resolvedActive.articles.some((a) => a.id === savedUi.selectedArticleId)
+                ? savedUi.selectedArticleId
+                : resolvedActive.articles[0]?.id || '';
+            setSelectedArticleId(validArt);
+          } else {
+            setCurrentProjectId('');
+            setSelectedArticleId('');
           }
         }
-
-        if (!active) return;
-        setProjects(merged);
-        cacheProjectsOffline(merged);
-        if (merged.length > 0) {
-          const preferredProjectId = currentProjectId || savedUi.currentProjectId || '';
-          const resolvedActive =
-            merged.find((p) => p.id === preferredProjectId) || merged[0];
-          setCurrentProjectId(resolvedActive.id);
-          const preferredArtId = selectedArticleId || savedUi.selectedArticleId || '';
-          const validArt =
-            preferredArtId && resolvedActive.articles.some((a) => a.id === preferredArtId)
-              ? preferredArtId
-              : resolvedActive.articles[0]?.id || '';
-          setSelectedArticleId(validArt);
-        } else {
-          setCurrentProjectId('');
-          setSelectedArticleId('');
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        const offlineCached = loadCachedOfflineProjects();
-        if (offlineCached.length > 0) {
-          setProjects(offlineCached);
-          const preferredId = currentProjectId || savedUi.currentProjectId || '';
-          const resolved = offlineCached.find((p) => p.id === preferredId) || offlineCached[0];
-          setCurrentProjectId(resolved.id);
-          const preferredArtId = selectedArticleId || savedUi.selectedArticleId || '';
-          const validArt =
-            preferredArtId && resolved.articles?.some((a) => a.id === preferredArtId)
-              ? preferredArtId
-              : resolved.articles?.[0]?.id || '';
-          setSelectedArticleId(validArt);
-          setSyncStatus('Offline');
-        } else {
+      } catch (err: any) {
+        if (!cancelled) {
           console.warn('Could not load review folders:', err?.message);
           setLoadError(err?.message || 'Could not reach database server.');
         }
-      })
-      .finally(() => {
-        if (active) setIsLoadingProjects(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Hydrate & reconcile signed-in user's cloud projects across sessions and app updates
-  const lastHydratedUidRef = useRef<string>('');
-  useEffect(() => {
-    if (!idToken || !user?.uid || isLoadingProjects) return;
-    const sessionKey = `${user.uid}:${idToken.slice(-12)}`;
-    if (lastHydratedUidRef.current === sessionKey) return;
-    lastHydratedUidRef.current = sessionKey;
-
-    let cancelled = false;
-    (async () => {
-      try {
-        setSyncStatus('Synchronizing');
-        const cloudList = await fetchCloudProjectsWithPayloads(idToken);
-        if (cancelled) return;
-        const localCached = loadCachedOfflineProjects();
-        const baseProjects = projectsRef.current;
-        const merged = mergeProjectsPreservingData(baseProjects, localCached, cloudList);
-
-        // Persist cloud-recovered projects absent from local disk, or protocol edits, WITHOUT resurrecting deleted articles
-        const localById = new Map(baseProjects.map((p) => [p.id, p]));
-        const cloudById = new Map(cloudList.map((c) => [c.id, c]));
-        for (const mProj of merged) {
-          const lProj = localById.get(mProj.id);
-          const protocolChanged =
-            lProj &&
-            computeProtocolFingerprint(extractProtocolSnapshot(mProj)) !==
-              computeProtocolFingerprint(extractProtocolSnapshot(lProj));
-          if (!lProj) {
-            apiService.createProjectFolder(mProj).catch(() => {});
-          } else if (protocolChanged) {
-            apiService.updateProjectFolder(mProj).catch(() => {});
-            apiService
-              .saveProtocolVault(mProj.id, {
-                snapshot: extractProtocolSnapshot(mProj),
-                reason: 'Reconciled protocol & framework across cloud/local sync',
-                source: 'sync',
-                allowReplace: true,
-              })
-              .catch(() => {});
-          }
-        }
-
-        if (merged.length > 0) {
-          setProjects(merged);
-          cacheProjectsOffline(merged);
-          setCurrentProjectId((prevId) => {
-            if (prevId && merged.some((p) => p.id === prevId)) return prevId;
-            return merged[0].id;
-          });
-        }
-
-        // Flush pending offline ops & push local authoritative deletions/projects up to cloud store
-        const cloudIds = new Set(cloudList.map((c) => c.id));
-        const flushed = await flushOfflineSyncQueue({
-          token: idToken,
-          uid: user.uid,
-          emailVerified: user.emailVerified,
-          projects: merged,
-        });
-        setPendingOps(flushed.remaining);
-
-        for (const proj of merged) {
-          const cloudCounterpart = cloudById.get(proj.id);
-          const localHasFewerArticlesThanCloud =
-            Boolean(cloudCounterpart) &&
-            (proj.articles?.length || 0) < (cloudCounterpart?.articles?.length || 0);
-          if (!cloudIds.has(proj.id) || localHasFewerArticlesThanCloud) {
-            await syncProjectToCloudBackend({
-              token: idToken,
-              uid: user.uid,
-              emailVerified: user.emailVerified,
-              project: proj,
-            }).catch(() => {});
-          }
-        }
+      } finally {
         if (!cancelled) {
-          setSyncStatus(flushed.remaining.length === 0 ? 'Synced' : 'Sync Failed');
+          lastLoadedScopeRef.current = activeScopeKey;
+          setIsLoadingProjects(false);
         }
-      } catch {
-        if (!cancelled) setSyncStatus('Sync Failed');
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [idToken, user?.uid, user?.emailVerified, isLoadingProjects]);
+  }, [authLoading, activeScopeKey, user?.uid, user?.emailVerified, idToken]);
 
   const triggerCloudBackgroundSync = async (
     targetProject: ReviewProject,
@@ -1155,7 +1185,7 @@ export default function App() {
   const handleDeleteProjectFolder = async (targetProjectId: string) => {
     const res = await apiService.deleteProjectFolder(targetProjectId);
     try {
-      localStorage.removeItem(`slr_search_history_${targetProjectId}`);
+      localStorage.removeItem(scopedStorageKey(`slr_search_history_${targetProjectId}`));
     } catch {}
     removeProjectProtocolFromVault(targetProjectId);
     const remainingProjects = projects.filter((p) => p.id !== targetProjectId);
@@ -1387,24 +1417,17 @@ export default function App() {
     const targetProj = projectsRef.current.find((p) => p.id === targetId);
     const existingArticles = [...(targetProj?.articles || [])];
 
-    const normDoi = (d?: string) => (d ? d.toLowerCase().trim() : '');
-    const normTitle = (t?: string) => (t ? t.toLowerCase().replace(/[^a-z0-9]/g, '') : '');
-
-    const canonByDoi = new Map<string, Article>();
-    const canonByTitle = new Map<string, Article>();
+    const canonByStrictKey = new Map<string, Article>();
     const seenSameDb = new Set<string>();
     const existingIds = new Set<string>();
 
     for (const ex of existingArticles) {
       existingIds.add(ex.id);
-      const dk = normDoi(ex.doi);
-      const tk = normTitle(ex.title);
+      const strictKey = buildStrictDuplicateKey(ex);
       const db = (ex.sourceDatabase || 'Other').toLowerCase().trim();
-      if (dk) seenSameDb.add(`${db}::doi:${dk}`);
-      if (tk.length > 12) seenSameDb.add(`${db}::title:${tk}`);
-      if (!ex.isDuplicate) {
-        if (dk && !canonByDoi.has(dk)) canonByDoi.set(dk, ex);
-        if (tk.length > 12 && !canonByTitle.has(tk)) canonByTitle.set(tk, ex);
+      if (strictKey) seenSameDb.add(`${db}::${strictKey}`);
+      if (!ex.isDuplicate && strictKey && !canonByStrictKey.has(strictKey)) {
+        canonByStrictKey.set(strictKey, ex);
       }
     }
 
@@ -1414,23 +1437,19 @@ export default function App() {
     for (const art of isolatedBatch) {
       if (existingIds.has(art.id)) continue;
       existingIds.add(art.id);
-      const dk = normDoi(art.doi);
-      const tk = normTitle(art.title);
+      const strictKey = buildStrictDuplicateKey(art);
       const incomingDb = (art.sourceDatabase || 'Other').trim();
       const incomingDbLower = incomingDb.toLowerCase();
 
       // Prevent duplicate re-import of the exact same paper from the exact same database
-      if (
-        (dk && seenSameDb.has(`${incomingDbLower}::doi:${dk}`)) ||
-        (tk.length > 12 && seenSameDb.has(`${incomingDbLower}::title:${tk}`))
-      ) {
+      // ONLY when BOTH normalized DOI and all normalized title words match strictly.
+      if (strictKey && seenSameDb.has(`${incomingDbLower}::${strictKey}`)) {
         continue;
       }
 
-      if (dk) seenSameDb.add(`${incomingDbLower}::doi:${dk}`);
-      if (tk.length > 12) seenSameDb.add(`${incomingDbLower}::title:${tk}`);
+      if (strictKey) seenSameDb.add(`${incomingDbLower}::${strictKey}`);
 
-      const canonical = (dk && canonByDoi.get(dk)) || (tk.length > 12 ? canonByTitle.get(tk) : undefined);
+      const canonical = strictKey ? canonByStrictKey.get(strictKey) : undefined;
 
       const toIdentificationRecord = (srcArt: Article, dbName: string) => ({
         id: `${srcArt.id}::${dbName.toLowerCase()}`,
@@ -1495,8 +1514,9 @@ export default function App() {
               ? art.databaseSourceRecords
               : [toIdentificationRecord(art, incomingDb)],
         };
-        if (dk && !canonByDoi.has(dk)) canonByDoi.set(dk, enrichedNew);
-        if (tk.length > 12 && !canonByTitle.has(tk)) canonByTitle.set(tk, enrichedNew);
+        if (strictKey && !canonByStrictKey.has(strictKey)) {
+          canonByStrictKey.set(strictKey, enrichedNew);
+        }
         newRecordsToInsert.push(enrichedNew);
       }
     }

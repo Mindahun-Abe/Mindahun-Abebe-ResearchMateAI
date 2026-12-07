@@ -527,7 +527,7 @@ ${
       'Not Primary Research',
       'Not Primary Sub-Type',
       'Not-English Language',
-      'Wrong Study Area',
+      'Does Not Fulfill PRISMA Protocol',
       'Detected Geographic Scale',
       'Detected Study Place / Hierarchy',
       'Geographic Eligibility Verdict',

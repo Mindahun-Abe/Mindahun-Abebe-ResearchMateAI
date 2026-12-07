@@ -332,9 +332,25 @@ export const GeographicEligibilitySelector: React.FC<GeographicEligibilitySelect
         </div>
 
         <div className="lg:col-span-6 bg-slate-900/90 border border-slate-800 rounded-xl p-2.5 space-y-1">
-          <label className="block text-[10px] font-bold uppercase tracking-wider text-indigo-300">
-            Active Geographic Eligibility Rule (Editable Summary)
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="block text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+              Active Geographic Eligibility Rule (Editable Summary)
+            </label>
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  geographicEligibility: 'Unspecified (No Geographic Restriction)',
+                  geographicTargetScale: 'any',
+                  geographicSelections: {},
+                  studyAreaBoundary: undefined,
+                })
+              }
+              className="text-[10px] text-slate-400 hover:text-teal-300 underline cursor-pointer"
+            >
+              Set Unspecified / Unrestricted
+            </button>
+          </div>
           <input
             type="text"
             value={geographicEligibility || ''}
@@ -346,7 +362,7 @@ export const GeographicEligibilitySelector: React.FC<GeographicEligibilitySelect
                 studyAreaBoundary,
               })
             }
-            placeholder="e.g., Ethiopia, Amhara Region, Debre Mawi Watershed..."
+            placeholder="Global / Unspecified (or e.g., Ethiopia, Amhara Region)..."
             className="w-full bg-slate-950 border border-slate-800 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-[11px] text-white placeholder:text-slate-500 focus:outline-none"
           />
         </div>

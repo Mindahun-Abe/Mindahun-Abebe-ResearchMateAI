@@ -315,21 +315,30 @@ export const ExportReportModule: React.FC<ExportReportModuleProps> = ({
 
   // Generate Document Content
   const documentTitle = project.title;
-  const isUav = project.id === 'uav-crop-health';
+  const isUav = project.id === 'uav-crop-health' || project.id === 'rev-1794544112951';
+  const isGullyDev = project.id === 'gully-erosion-ml' || project.id === 'rev-1795212485270-kle7';
+  const projectScopeDesc = project.scope || project.subtitle || project.title || 'the target review domain';
+  const projectDisciplineDesc = project.discipline || 'the target discipline';
 
   // 1. Abstract
   const abstractText = isUav
     ? `Agricultural crop monitoring is undergoing a paradigm shift driven by ultra-high-resolution unmanned aerial vehicle (UAV) remote sensing and machine learning. This systematic literature review synthesizes evidence across sensor technologies (multispectral, thermal, hyperspectral, RGB), flight planning parameters (altitude, GSD, speed, overlap), micro-scale stress detection fidelity, and measured operational latencies. Following PRISMA 2020 guidelines and the PICOC framework (Booth et al., 2016), we evaluated ${prismaNumbers.totalIdentified} candidate records from Scopus, Web of Science, IEEE Xplore, and ScienceDirect, synthesizing ${includedArticles.length} eligible empirical studies. Results demonstrate that sub-5 cm GSD is essential to isolate foliar symptoms from background soil. While edge-computing pipelines achieve 11.8 to 18.4 minute turnaround times, conventional offline photogrammetry requires 3 to 24 hours. Furthermore, we find that enforcing spatial-block cross-validation reduces reported F1-score inflation by up to 22%, underscoring the critical necessity of spatial leakage mitigation for field-ready precision agriculture.`
-    : `Gully erosion represents an acute land degradation process threatening watershed integrity and agricultural sustainability globally, with critical vulnerability across highland catchments such as the Ethiopian highlands. This systematic review and meta-synthesis evaluates machine learning (Random Forest, XGBoost, Support Vector Machines) and deep learning (1D/2D-CNNs) architectures for spatial susceptibility mapping. Synthesizing ${includedArticles.length} included studies under the PRISMA 2020 and PICOC frameworks, we examine geo-environmental conditioning factor hierarchies, gully inventory sampling protocols, and model transferability. Results demonstrate that gradient-boosted tree ensembles and deep neural networks consistently outperform traditional multi-criteria benchmarks (AHP, Frequency Ratio) with mean AUC-ROC surpassing 0.93. In the Ethiopian highlands subgroup, Topographic Wetness Index (TWI), stream proximity, and Vertisol lithology emerge as primary geomorphological drivers. We formulate standardized guidelines for addressing spatial autocorrelation, negative sampling bias, and cross-catchment deployment.`;
+    : isGullyDev
+    ? `Gully erosion represents an acute land degradation process threatening watershed integrity and agricultural sustainability globally, with critical vulnerability across highland catchments such as the Ethiopian highlands. This systematic review and meta-synthesis evaluates machine learning (Random Forest, XGBoost, Support Vector Machines) and deep learning (1D/2D-CNNs) architectures for spatial susceptibility mapping. Synthesizing ${includedArticles.length} included studies under the PRISMA 2020 and PICOC frameworks, we examine geo-environmental conditioning factor hierarchies, gully inventory sampling protocols, and model transferability. Results demonstrate that gradient-boosted tree ensembles and deep neural networks consistently outperform traditional multi-criteria benchmarks (AHP, Frequency Ratio) with mean AUC-ROC surpassing 0.93. In the Ethiopian highlands subgroup, Topographic Wetness Index (TWI), stream proximity, and Vertisol lithology emerge as primary geomorphological drivers. We formulate standardized guidelines for addressing spatial autocorrelation, negative sampling bias, and cross-catchment deployment.`
+    : `This systematic literature review synthesizes peer-reviewed empirical evidence on "${project.title}" within ${projectDisciplineDesc}. Following ${activeProtocolStd.label} and the ${activeFramework.fullTitle} framework, we identified ${prismaNumbers.totalIdentified} candidate records across configured academic databases and synthesized ${includedArticles.length} eligible included studies published during ${project.publicationYears || 'the review period'}. Addressing ${project.researchQuestions?.length || 0} structured research questions, the synthesis evaluates ${project.picoc?.intervention || 'primary interventions and methodologies'}, ${project.picoc?.comparison || 'comparative baselines'}, and ${project.picoc?.outcome || 'measured empirical outcomes'} across ${project.picoc?.context || 'documented study contexts'}.`;
 
   // 2. Background and Rationale
   const backgroundText = isUav
     ? `Timely and accurate detection of crop health dynamics is essential to modern precision agriculture and global food security. Conventional monitoring has historically relied on satellite constellations (e.g., Sentinel-2 MSI at 10–20 m, Landsat-8/9 at 30 m) or manual field scouting. Although satellite platforms provide broad spatial coverage, their spatial and temporal resolutions are insufficient for detecting micro-scale canopy stress, sub-centimeter foliar disease lesions, or intra-row moisture variability before irreversible yield penalties manifest.
 
 Unmanned Aerial Vehicles (UAVs) equipped with ultra-high-resolution sensors bridge this observational gap, achieving ground sampling distances (GSD) from millimeters to centimeters. However, operational deployment requires balancing spatial detail, flight endurance, radiometric calibration, and processing latency to deliver actionable information to farm managers.`
-    : `Soil erosion by water is a dominant driver of land degradation worldwide, stripping productive topsoil, incising fertile agricultural land, and exacerbating reservoir siltation. Gully erosion constitutes the most destructive phase of this process, accounting for up to 70–90% of total sediment yield in vulnerable catchments despite occupying a modest fraction of catchment area. In the Ethiopian highlands—particularly the Upper Blue Nile and Rift Valley basins—steep topography, intense convective rainfall, deforestation, and erodible Vertisols drive severe gully propagation.
+    : isGullyDev
+    ? `Soil erosion by water is a dominant driver of land degradation worldwide, stripping productive topsoil, incising fertile agricultural land, and exacerbating reservoir siltation. Gully erosion constitutes the most destructive phase of this process, accounting for up to 70–90% of total sediment yield in vulnerable catchments despite occupying a modest fraction of catchment area. In the Ethiopian highlands—particularly the Upper Blue Nile and Rift Valley basins—steep topography, intense convective rainfall, deforestation, and erodible Vertisols drive severe gully propagation.
 
-Spatial susceptibility mapping identifies priority conservation zones. Recent advances in geocomputation, GIS, and machine learning offer high-precision predictive modeling, replacing subjective empirical heuristics with robust, multi-variable spatial decision tools.`;
+Spatial susceptibility mapping identifies priority conservation zones. Recent advances in geocomputation, GIS, and machine learning offer high-precision predictive modeling, replacing subjective empirical heuristics with robust, multi-variable spatial decision tools.`
+    : `Research on ${projectScopeDesc} spans multiple methodological traditions, empirical settings, and evaluation benchmarks within ${projectDisciplineDesc}. Fragmentation across primary studies makes it challenging to compare ${project.picoc?.intervention || 'interventions and analytical methods'} consistently or evaluate their reliability against ${project.picoc?.comparison || 'baseline approaches'}.
+
+This systematic review consolidates the peer-reviewed evidence base under ${activeProtocolStd.label}, establishing transparent inclusion boundaries, standardized quality appraisal, and reproducible evidence synthesis across ${project.picoc?.context || 'relevant study contexts'}.`;
 
   // 3. Problem Statement
   const problemStatementText = isUav
@@ -338,10 +347,15 @@ Spatial susceptibility mapping identifies priority conservation zones. Recent ad
 2. Spatial Leakage and Inflated Accuracy: Random pixel or plant partitioning across contiguous fields introduces spatial autocorrelation between training and test sets, artificially inflating reported model accuracy by 15–25%.
 3. Radiometric and Environmental Sensitivity: Diurnal illumination changes, cloud shadow drift, and wind-induced canopy motion induce substantial noise in derived vegetation indices (e.g., NDVI, NDRE, CWSI).
 4. Validation Deficiencies: Many studies omit independent cross-season, cross-site, or blind multi-farm validation.`
-    : `In gully erosion susceptibility modeling, three major methodological deficits persist:
+    : isGullyDev
+    ? `In gully erosion susceptibility modeling, three major methodological deficits persist:
 1. Spatial Autocorrelation & Sampling Bias: Non-gully (absence) sample generation protocols vary widely; inadequate spatial buffering produces overlapping training-testing clusters that overstate predictive skill.
 2. Digital Elevation Model (DEM) Scale Discrepancies: Utilizing coarse 30 m SRTM data obscures micro-topographic gully headcuts that ALOS PALSAR 12.5 m or LiDAR datasets resolve.
-3. Limited Cross-Catchment Transferability: Models trained in one watershed exhibit significant performance drops when applied to adjacent basins without localized retraining or domain adaptation.`;
+3. Limited Cross-Catchment Transferability: Models trained in one watershed exhibit significant performance drops when applied to adjacent basins without localized retraining or domain adaptation.`
+    : `Three core evidence gaps motivate this systematic review of "${project.title}":
+1. Heterogeneity of Study Designs & Reporting: Primary studies employ varied protocols, sample structures, and outcome metrics, limiting direct cross-study comparability.
+2. Methodological & Validation Consistency: Differences in baseline controls, confounding adjustment, and independent validation rigor complicate evidence synthesis.
+3. Context Transferability & Practical Readiness: Consolidated evaluation is needed to clarify how findings generalize across ${project.picoc?.context || 'real-world operational settings'}.`;
 
   // 4. Research Aim & Objectives
   const objectivesList = isUav
@@ -353,13 +367,21 @@ Spatial susceptibility mapping identifies priority conservation zones. Recent ad
         'Benchmark measured end-to-end operational turnaround latencies (acquisition to actionable prescription map).',
         'Formulate methodological protocols to eliminate spatial leakage and establish operational readiness standards.',
       ]
-    : [
+    : isGullyDev
+    ? [
         'Synthesize algorithm performance (RF, SVM, XGBoost, CNNs, hybrid ensembles) for catchment-scale gully susceptibility mapping.',
         'Identify the most influential geo-environmental conditioning factors globally and within the Ethiopian highland subgroup.',
         'Assess inventory mapping techniques, sample size requirements, and negative sampling strategies.',
         'Quantify performance improvements of modern machine learning over traditional bivariate statistical methods (AHP, Frequency Ratio).',
         'Evaluate spatial transferability across distinct agro-ecological zones and catchments.',
         'Deliver evidence-based land rehabilitation guidelines for Ethiopian soil and water conservation.',
+      ]
+    : [
+        `Systematically identify and catalog peer-reviewed empirical studies addressing ${projectScopeDesc}.`,
+        `Evaluate ${project.picoc?.intervention || 'primary interventions and methods'} relative to ${project.picoc?.comparison || 'baseline alternatives'}.`,
+        `Synthesize reported empirical outcomes (${project.picoc?.outcome || 'primary metrics and findings'}) across included studies.`,
+        `Appraise methodological quality, risk of bias, and reproducibility using standardized criteria.`,
+        `Identify research gaps and formulate actionable recommendations for future studies and practice.`,
       ];
 
   // 5. Build Markdown Content

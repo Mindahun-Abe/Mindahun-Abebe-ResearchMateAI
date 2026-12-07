@@ -61,6 +61,7 @@ import { FastOnlineSearchPanel } from './FastOnlineSearchPanel';
 import { NotebookStudioModal } from './NotebookStudioModal';
 import { AutoSaveStatusInfo, ModuleWorkbenchControls } from './ModuleWorkbenchControls';
 import { ScreeningConsistencyPanel } from './ScreeningConsistencyPanel';
+import { buildStrictDuplicateKey } from '../utils/strictDuplicateMatcher';
 import {
   applyManualScreeningDecision,
   computeAuthoritativePrismaCounts,
@@ -76,6 +77,8 @@ import {
   normalizeValidDoi,
   validateArticleMetadata,
 } from '../utils/citationFormatter';
+import { useAuth } from '../contexts/AuthContext';
+import { scopedStorageKey } from '../utils/workspaceScope';
 
 type BulkRemoveMode = 'ids' | 'all' | 'excluded' | 'duplicates' | 'uncertain' | 'unscreened' | 'delete_folder';
 
@@ -288,13 +291,15 @@ export const ArticleLibrary: React.FC<ArticleLibraryProps> = ({
   }, [subLibraryArticles]);
 
   // Search History & Reproducibility Tracker States
+  const { user } = useAuth();
+  const activeScopeUid = user?.uid || '';
   const [showHistoryDropdown, setShowHistoryDropdown] = useState(false);
   const [copiedQueryId, setCopiedQueryId] = useState<string | null>(null);
 
-  // Initialize search history from localStorage (never pre-seed sample/other-review queries)
+  // Initialize search history from scoped localStorage (never pre-seed sample/other-review queries)
   const [searchHistory, setSearchHistory] = useState<SearchHistoryEntry[]>(() => {
     try {
-      const stored = localStorage.getItem(`slr_search_history_${project.id}`);
+      const stored = localStorage.getItem(scopedStorageKey(`slr_search_history_${project.id}`));
       if (stored) {
         return JSON.parse(stored);
       }
@@ -307,7 +312,7 @@ export const ArticleLibrary: React.FC<ArticleLibraryProps> = ({
   const saveSearchHistory = (updated: SearchHistoryEntry[]) => {
     setSearchHistory(updated);
     try {
-      localStorage.setItem(`slr_search_history_${project.id}`, JSON.stringify(updated));
+      localStorage.setItem(scopedStorageKey(`slr_search_history_${project.id}`), JSON.stringify(updated));
     } catch (e) {
       console.warn('Failed to save search history', e);
     }
@@ -315,7 +320,7 @@ export const ArticleLibrary: React.FC<ArticleLibraryProps> = ({
 
   useEffect(() => {
     try {
-      const stored = localStorage.getItem(`slr_search_history_${project.id}`);
+      const stored = localStorage.getItem(scopedStorageKey(`slr_search_history_${project.id}`));
       if (stored) {
         setSearchHistory(JSON.parse(stored));
       } else {
@@ -325,7 +330,7 @@ export const ArticleLibrary: React.FC<ArticleLibraryProps> = ({
       console.warn('Could not read search history for project', e);
       setSearchHistory([]);
     }
-  }, [project.id]);
+  }, [project.id, activeScopeUid]);
 
   const recordSearchQuery = (queryToRecord: string, matchCount?: number) => {
     const trimmed = queryToRecord.trim();
@@ -811,36 +816,25 @@ export const ArticleLibrary: React.FC<ArticleLibraryProps> = ({
     setIsBatchScreening(false);
   };
 
-  // Helper for title similarity
-  const cleanStr = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-
-  // Detect duplicates strictly inside active folder
+  // Detect strict duplicates inside active folder: requires BOTH identical normalized DOI AND all title words matching
   const duplicateClusters = useMemo(() => {
     const clusters: { original: Article; duplicates: Article[] }[] = [];
     const seenMap = new Map<string, Article>();
 
     for (const art of subLibraryArticles) {
-      const doiKey = art.doi ? art.doi.toLowerCase().trim() : null;
-      const titleKey = cleanStr(art.title);
+      const strictKey = buildStrictDuplicateKey(art);
+      if (!strictKey) continue;
 
-      let matchedOriginal: Article | undefined;
-
-      if (doiKey && seenMap.has(doiKey)) {
-        matchedOriginal = seenMap.get(doiKey);
-      } else if (titleKey.length > 15 && seenMap.has(titleKey)) {
-        matchedOriginal = seenMap.get(titleKey);
-      }
-
+      const matchedOriginal = seenMap.get(strictKey);
       if (matchedOriginal) {
-        let cluster = clusters.find((c) => c.original.id === matchedOriginal!.id);
+        let cluster = clusters.find((c) => c.original.id === matchedOriginal.id);
         if (!cluster) {
           cluster = { original: matchedOriginal, duplicates: [] };
           clusters.push(cluster);
         }
         cluster.duplicates.push(art);
       } else {
-        if (doiKey) seenMap.set(doiKey, art);
-        if (titleKey.length > 15) seenMap.set(titleKey, art);
+        seenMap.set(strictKey, art);
       }
     }
 
@@ -2950,7 +2944,7 @@ export const ArticleLibrary: React.FC<ArticleLibraryProps> = ({
 
             <div className="p-6 overflow-y-auto space-y-4 flex-1">
               <p className="text-xs text-slate-300">
-                PRISMA 2020 requires deduplicating records imported from Scopus, Web of Science, IEEE Xplore, and other databases while recording the deduplication method.
+                PRISMA 2020 strict deduplication matches records only when BOTH their normalized DOI AND all normalized title words match across Scopus, Web of Science, IEEE Xplore, and other databases.
               </p>
 
               <div className="space-y-4">

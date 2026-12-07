@@ -12,6 +12,9 @@ import {
   sanitizeAuthorsList,
   validateArticleMetadata,
 } from '../utils/citationFormatter';
+import { buildStrictDuplicateKey } from '../utils/strictDuplicateMatcher';
+import { useAuth } from '../contexts/AuthContext';
+import { scopedStorageKey } from '../utils/workspaceScope';
 import {
   AlertCircle,
   BookOpen,
@@ -233,12 +236,14 @@ export const FastOnlineSearchPanel: React.FC<FastOnlineSearchPanelProps> = ({
   onClose,
   compact = false,
 }) => {
+  const { user } = useAuth();
+  const activeScopeUid = user?.uid || '';
   const [query, setQuery] = useState('');
   const [database, setDatabase] = useState<string>('all');
   const [customDbInput, setCustomDbInput] = useState('');
   const [savedCustomDatabases, setSavedCustomDatabases] = useState<string[]>(() => {
     try {
-      const raw = localStorage.getItem('slr_custom_database_sources');
+      const raw = localStorage.getItem(scopedStorageKey('slr_custom_database_sources'));
       return raw ? JSON.parse(raw) : [];
     } catch {
       return [];
@@ -299,6 +304,24 @@ export const FastOnlineSearchPanel: React.FC<FastOnlineSearchPanelProps> = ({
   const effectiveProjectId = targetProjectId || project?.id || '';
 
   useEffect(() => {
+    try {
+      const raw = localStorage.getItem(scopedStorageKey('slr_custom_database_sources'));
+      setSavedCustomDatabases(raw ? JSON.parse(raw) : []);
+    } catch {
+      setSavedCustomDatabases([]);
+    }
+    setResults([]);
+    setAddedKeys(new Set());
+    setStagedCheckedMap({});
+    setSearchMeta(null);
+    setActiveBatchId('');
+    setActiveSearchMeta(null);
+    setErrorMsg('');
+    setStatusBanner(null);
+  }, [activeScopeUid]);
+
+  useEffect(() => {
+    setAddedKeys(new Set());
     setSearchSessions(project?.onlineSearchSessions || []);
     if (!effectiveProjectId) return;
     apiService
@@ -323,39 +346,26 @@ export const FastOnlineSearchPanel: React.FC<FastOnlineSearchPanelProps> = ({
     [searchBy]
   );
 
-  // Map existing library articles by DOI & normalized title to spot cross-DB duplicates immediately
+  // Map existing library articles strictly by BOTH normalized DOI AND all normalized title words
   const existingLibraryByKey = useMemo(() => {
     const map = new Map<string, Article>();
     (project?.articles || []).forEach((a) => {
-      if (a.doi) {
-        const dk = `doi:${a.doi.toLowerCase().trim()}`;
-        if (!map.has(dk)) map.set(dk, a);
-      }
-      if (a.title) {
-        const tk = `title:${a.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
-        if (tk.length > 18 && !map.has(tk)) map.set(tk, a);
+      const strictKey = buildStrictDuplicateKey(a);
+      if (strictKey && !map.has(strictKey)) {
+        map.set(strictKey, a);
       }
     });
     return map;
   }, [project?.articles]);
 
   const findExistingMatch = (item: OnlineResultItem): Article | undefined => {
-    const doiKey = item.doi ? `doi:${item.doi.toLowerCase().trim()}` : '';
-    const titleKey = `title:${(item.title || '').toLowerCase().replace(/[^a-z0-9]/g, '')}`;
-    return (
-      (doiKey ? existingLibraryByKey.get(doiKey) : undefined) ||
-      (titleKey.length > 18 ? existingLibraryByKey.get(titleKey) : undefined)
-    );
+    const strictKey = buildStrictDuplicateKey(item);
+    return strictKey ? existingLibraryByKey.get(strictKey) : undefined;
   };
 
   const isAlreadyInLibrary = (item: OnlineResultItem) => {
-    const doiKey = item.doi ? `doi:${item.doi.toLowerCase().trim()}` : '';
-    const titleKey = `title:${(item.title || '').toLowerCase().replace(/[^a-z0-9]/g, '')}`;
-    return (
-      Boolean(findExistingMatch(item)) ||
-      (doiKey && addedKeys.has(doiKey)) ||
-      (titleKey.length > 18 && addedKeys.has(titleKey))
-    );
+    const strictKey = buildStrictDuplicateKey(item);
+    return Boolean(findExistingMatch(item)) || Boolean(strictKey && addedKeys.has(strictKey));
   };
 
   const saveCustomDatabaseOption = (name: string) => {
@@ -364,7 +374,7 @@ export const FastOnlineSearchPanel: React.FC<FastOnlineSearchPanelProps> = ({
     const updated = Array.from(new Set([cleaned, ...savedCustomDatabases])).slice(0, 20);
     setSavedCustomDatabases(updated);
     try {
-      localStorage.setItem('slr_custom_database_sources', JSON.stringify(updated));
+      localStorage.setItem(scopedStorageKey('slr_custom_database_sources'), JSON.stringify(updated));
     } catch {}
     setDatabase(`custom:${cleaned}`);
     setCustomDbInput('');
@@ -827,10 +837,11 @@ export const FastOnlineSearchPanel: React.FC<FastOnlineSearchPanelProps> = ({
   };
 
   const markItemAdded = (item: OnlineResultItem) => {
+    const strictKey = buildStrictDuplicateKey(item);
+    if (!strictKey) return;
     setAddedKeys((prev) => {
       const next = new Set(prev);
-      if (item.doi) next.add(`doi:${item.doi.toLowerCase().trim()}`);
-      if (item.title) next.add(`title:${item.title.toLowerCase().replace(/[^a-z0-9]/g, '')}`);
+      next.add(strictKey);
       return next;
     });
   };

@@ -45,6 +45,7 @@ import {
   validateArticleMetadata,
 } from '../utils/citationFormatter';
 import { AutoSaveStatusInfo, ModuleWorkbenchControls } from './ModuleWorkbenchControls';
+import { getWorkspaceRequestHeaders } from '../utils/workspaceScope';
 
 type CorpusScopeMode = 'included' | 'included_starred' | 'selected' | 'all';
 type ResponseModeId = 'qa' | 'flexible_review' | 'rq_matrix' | 'methods_critique' | 'custom_outline';
@@ -532,7 +533,7 @@ export const ResearchBriefingModule: React.FC<ResearchBriefingModuleProps> = ({
 
       const res = await fetch('/api/export/notebook-bundle', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getWorkspaceRequestHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           project: {
             id: project.id,

@@ -136,9 +136,9 @@ export const PRISMA_DIAGNOSTIC_CATEGORIES: PrismaDiagnosticCategoryMeta[] = [
   },
   {
     code: 'wrong_study_area',
-    label: 'Wrong study area',
-    shortLabel: 'Wrong Study Area',
-    description: 'Geographic study area conflicts with protocol geographic eligibility or PICOC context.',
+    label: 'Does not fulfill PRISMA protocol & framework boundary criteria',
+    shortLabel: 'Does Not Fulfill PRISMA Protocol',
+    description: 'Violates configured PRISMA protocol & framework boundary constraints (excludes unspecified geographic locations).',
   },
   {
     code: 'not_accessible',
@@ -1092,16 +1092,22 @@ export function detectPrismaExclusionDiagnostics(
     notEnglishDetected ? 94 : 92
   );
 
-  // --- 4. Wrong study area (Multi-scale hierarchical sensing: Global -> Continental -> Country -> Regional -> Zonal -> Woreda -> Watershed) ---
+  // --- 4. PRISMA protocol & framework boundary check (excludes unspecified geographic locations) ---
   const geoAssessment = preGeoAssessment || assessGeographicEligibility(article, project);
-  const wrongAreaDetected = !geoAssessment.isEligible;
+  const wrongAreaDetected = Boolean(
+    geoAssessment.isStrictGeographicScope &&
+      geoAssessment.detectedScale !== 'unspecified' &&
+      !geoAssessment.isEligible
+  );
   const wrongAreaEvidence = geoAssessment.evidenceSnippet
     ? `Scale: ${geoAssessment.detectedScaleLabel} | Verdict: ${geoAssessment.verdictLabel} | Places: ${geoAssessment.evidenceSnippet}`
     : `Scale: ${geoAssessment.detectedScaleLabel} | Verdict: ${geoAssessment.verdictLabel}`;
   const wrongAreaRes = applyOverride(
     'wrong_study_area',
     wrongAreaDetected,
-    geoAssessment.interpretiveSummary,
+    wrongAreaDetected
+      ? geoAssessment.interpretiveSummary
+      : 'Fulfills PRISMA protocol & framework geographic scope (or location unspecified/unrestricted)',
     wrongAreaEvidence,
     geoAssessment.confidence
   );

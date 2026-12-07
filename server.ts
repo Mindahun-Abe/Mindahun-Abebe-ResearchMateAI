@@ -24,6 +24,7 @@ import {
   enrichProtocolStepWithAi,
 } from './src/server/protocolBuilderService.ts';
 import { assessGeographicEligibility } from './src/utils/geographicSensing.ts';
+import { buildStrictDuplicateKey } from './src/utils/strictDuplicateMatcher.ts';
 import {
   evaluateIntegratedConceptAlignment,
   evaluateRuleWithPhraseInterconnection,
@@ -315,6 +316,202 @@ function isFolderInsideReviewsRoot(folderPath: string): boolean {
   return resolvedTarget.startsWith(resolvedRoot + path.sep);
 }
 
+const DEVELOPER_OWNER_EMAIL = 'mindahun77@gmail.com';
+const LEGACY_DEVELOPER_PROJECT_IDS = new Set([
+  'rev-1795212485270-kle7',
+  'rev-1794544112951',
+]);
+const VALID_WORKSPACE_HEADER_RE = /^[a-zA-Z0-9_-]{8,80}$/;
+
+interface ServerWorkspaceScope {
+  type: 'user' | 'device' | 'none';
+  uid?: string;
+  email?: string;
+  isDeveloper: boolean;
+  workspaceId?: string;
+}
+
+function resolveServerWorkspaceScope(req: AuthRequest): ServerWorkspaceScope {
+  if (req.user?.uid) {
+    const email = String(req.user.email || '').trim().toLowerCase();
+    const isDeveloper = email === DEVELOPER_OWNER_EMAIL && Boolean(req.user.email_verified);
+    return {
+      type: 'user',
+      uid: String(req.user.uid),
+      email,
+      isDeveloper,
+    };
+  }
+  const rawHeader = String(req.headers['x-workspace-id'] || '').trim();
+  if (rawHeader && VALID_WORKSPACE_HEADER_RE.test(rawHeader)) {
+    return {
+      type: 'device',
+      workspaceId: rawHeader,
+      isDeveloper: false,
+    };
+  }
+  return {
+    type: 'none',
+    isDeveloper: false,
+  };
+}
+
+function readFolderOwnershipMeta(folderPath: string): {
+  projectId: string;
+  ownerUid: string;
+  workspaceId: string;
+} {
+  const meta =
+    safeReadJsonSync<any>(path.join(folderPath, 'project.json')) ||
+    safeReadJsonSync<any>(path.join(folderPath, 'project.json.bak')) ||
+    null;
+  const part = safeReadJsonSync<any>(path.join(folderPath, 'database.partition.json'));
+  const man = safeReadJsonSync<any>(path.join(folderPath, 'sources_manifest.json'));
+  const projectId = String(meta?.id || part?.partitionId || man?.reviewId || '');
+  const ownerUid = meta?.ownerUid ? String(meta.ownerUid).trim() : '';
+  const workspaceId = meta?.workspaceId ? String(meta.workspaceId).trim() : '';
+  return { projectId, ownerUid, workspaceId };
+}
+
+function canAccessOwnershipRecord(
+  ownership: { projectId: string; ownerUid: string; workspaceId: string },
+  scope: ServerWorkspaceScope
+): boolean {
+  if (scope.type === 'none') return false;
+  const { projectId, ownerUid, workspaceId } = ownership;
+
+  if (scope.type === 'user') {
+    if (ownerUid) {
+      return ownerUid === scope.uid;
+    }
+    // Unowned legacy folders on disk are ONLY visible to the verified developer
+    if (scope.isDeveloper) {
+      return !workspaceId;
+    }
+    return false;
+  }
+
+  // scope.type === 'device'
+  if (ownerUid) return false;
+  if (LEGACY_DEVELOPER_PROJECT_IDS.has(projectId)) return false;
+  return Boolean(workspaceId && workspaceId === scope.workspaceId);
+}
+
+function canAccessProjectFolder(folderPath: string, scope: ServerWorkspaceScope): boolean {
+  if (!folderPath || !isFolderInsideReviewsRoot(folderPath) || !fs.existsSync(folderPath)) {
+    return false;
+  }
+  return canAccessOwnershipRecord(readFolderOwnershipMeta(folderPath), scope);
+}
+
+function stampProjectOwnership(
+  meta: Record<string, any>,
+  scope?: ServerWorkspaceScope,
+  existingDiskMeta?: Record<string, any> | null
+): Record<string, any> {
+  const cleaned = { ...meta };
+  delete cleaned.ownerUid;
+  delete cleaned.ownerEmail;
+  delete cleaned.ownerType;
+  delete cleaned.workspaceId;
+
+  if (scope?.type === 'user' && scope.uid) {
+    return {
+      ...cleaned,
+      ownerUid: scope.uid,
+      ownerEmail: scope.email || existingDiskMeta?.ownerEmail || '',
+      ownerType: 'user',
+    };
+  }
+  if (scope?.type === 'device' && scope.workspaceId) {
+    return {
+      ...cleaned,
+      workspaceId: scope.workspaceId,
+      ownerType: 'device',
+    };
+  }
+  if (existingDiskMeta?.ownerUid) {
+    return {
+      ...cleaned,
+      ownerUid: existingDiskMeta.ownerUid,
+      ...(existingDiskMeta.ownerEmail ? { ownerEmail: existingDiskMeta.ownerEmail } : {}),
+      ownerType: 'user',
+    };
+  }
+  if (existingDiskMeta?.workspaceId) {
+    return {
+      ...cleaned,
+      workspaceId: existingDiskMeta.workspaceId,
+      ownerType: 'device',
+    };
+  }
+  return cleaned;
+}
+
+function authorizeProjectFolderAccess(
+  req: AuthRequest,
+  res: Response,
+  projectId: string
+): { scope: ServerWorkspaceScope; folderPath: string } | null {
+  const scope = resolveServerWorkspaceScope(req);
+  if (scope.type === 'none') {
+    res.status(401).json({ error: 'Authentication or valid X-Workspace-Id header is required.' });
+    return null;
+  }
+  const folderPath = findFolderForProjectId(projectId);
+  if (!folderPath || !fs.existsSync(folderPath) || !isFolderInsideReviewsRoot(folderPath)) {
+    res.status(404).json({ error: 'Partitioned review database folder not found' });
+    return null;
+  }
+  if (!canAccessProjectFolder(folderPath, scope)) {
+    res.status(403).json({ error: 'Forbidden: You do not have access to this review folder.' });
+    return null;
+  }
+  return { scope, folderPath };
+}
+
+function authorizeOrInitFolderScope(
+  req: AuthRequest,
+  res: Response,
+  projectId: string
+): { scope: ServerWorkspaceScope; folderPath: string | null } | null {
+  const scope = resolveServerWorkspaceScope(req);
+  if (scope.type === 'none') {
+    res.status(401).json({ error: 'Authentication or valid X-Workspace-Id header is required.' });
+    return null;
+  }
+  const existingFolderPath = findFolderForProjectId(projectId);
+  if (existingFolderPath) {
+    if (!isFolderInsideReviewsRoot(existingFolderPath)) {
+      res.status(403).json({ error: 'Forbidden: Invalid review folder path.' });
+      return null;
+    }
+    if (!canAccessProjectFolder(existingFolderPath, scope)) {
+      res.status(403).json({ error: 'Forbidden: Review folder belongs to another user or device.' });
+      return null;
+    }
+  }
+  return { scope, folderPath: existingFolderPath };
+}
+
+function authorizeQuantOrProtocolScope(
+  req: AuthRequest,
+  res: Response,
+  projectId: string
+): { scope: ServerWorkspaceScope; folderPath: string | null } | null {
+  const scope = resolveServerWorkspaceScope(req);
+  if (scope.type === 'none') {
+    res.status(401).json({ error: 'Authentication or valid X-Workspace-Id header is required.' });
+    return null;
+  }
+  const folderPath = findFolderForProjectId(projectId);
+  if (folderPath && !canAccessProjectFolder(folderPath, scope)) {
+    res.status(403).json({ error: 'Forbidden: You do not have access to this review folder.' });
+    return null;
+  }
+  return { scope, folderPath };
+}
+
 function getDeletedOnlineArchivePath(folderPath: string): string {
   return path.join(folderPath, 'deleted_online_articles.json');
 }
@@ -379,7 +576,10 @@ function readFolderProjectId(folderPath: string): string | null {
   return null;
 }
 
-function writeProjectToFolder(project: any, options?: { allowClearArticles?: boolean }) {
+function writeProjectToFolder(
+  project: any,
+  options?: { allowClearArticles?: boolean; scope?: ServerWorkspaceScope }
+) {
   ensureDir(REVIEWS_DB_ROOT);
   const existingFolderPath = findFolderForProjectId(project.id);
   const requestedFolderName = sanitizeCustomFolderName(project.databaseFolderName || '');
@@ -438,7 +638,7 @@ function writeProjectToFolder(project: any, options?: { allowClearArticles?: boo
     } catch {}
   }
 
-  const { articles, workbenchState, ...projectMeta } = project;
+  const { articles, workbenchState, ...rawProjectMeta } = project;
   // Never auto-clear an existing review folder's database when saving metadata or updating folder details
   const incomingArticles = Array.isArray(articles) ? articles : [];
   const sourceArticles =
@@ -463,10 +663,11 @@ function writeProjectToFolder(project: any, options?: { allowClearArticles?: boo
     } catch {}
   }
 
+  const ownedProjectMeta = stampProjectOwnership(rawProjectMeta, options?.scope, existingDiskMeta);
   const metaWithFolder = {
-    ...projectMeta,
+    ...ownedProjectMeta,
     protocolSchemaVersion: PROTOCOL_SCHEMA_VERSION,
-    protocolUpdatedAt: projectMeta.protocolUpdatedAt || nowIso,
+    protocolUpdatedAt: ownedProjectMeta.protocolUpdatedAt || nowIso,
     databaseFolderName: finalFolderName,
     databaseFolderPath: `database/reviews/${finalFolderName}`,
     updatedAt: nowIso,
@@ -506,8 +707,11 @@ function writeProjectToFolder(project: any, options?: { allowClearArticles?: boo
   };
 }
 
-function seedAndLoadAllReviewFolders(): any[] {
+function seedAndLoadAllReviewFolders(scope?: ServerWorkspaceScope): any[] {
   ensureDir(REVIEWS_DB_ROOT);
+  if (scope && scope.type === 'none') {
+    return [];
+  }
   const legacyDeletedFolders = path.resolve(__dirname, 'database', '.deleted_folders.json');
   if (fs.existsSync(legacyDeletedFolders)) {
     try { fs.unlinkSync(legacyDeletedFolders); } catch {}
@@ -517,6 +721,9 @@ function seedAndLoadAllReviewFolders(): any[] {
   const currentDirs = fs.readdirSync(REVIEWS_DB_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
   for (const dir of currentDirs) {
     const folderPath = path.join(REVIEWS_DB_ROOT, dir.name);
+    if (scope && !canAccessProjectFolder(folderPath, scope)) {
+      continue;
+    }
     const tombPath = path.join(folderPath, 'deleted_tombstones.json');
     if (fs.existsSync(tombPath)) {
       try { fs.unlinkSync(tombPath); } catch {}
@@ -882,22 +1089,28 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
 // -------------------------------------------------------------
 // Isolated Sub-Library Folder APIs (Each Review Title gets its own DB folder)
 // -------------------------------------------------------------
-app.get('/api/projects', (_req: Request, res: Response) => {
+app.get('/api/projects', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
-    const projects = seedAndLoadAllReviewFolders();
+    const scope = resolveServerWorkspaceScope(req);
+    if (scope.type === 'none') {
+      return res.json({ projects: [], databaseRoot: 'database/reviews' });
+    }
+    const projects = seedAndLoadAllReviewFolders(scope);
     return res.json({ projects, databaseRoot: 'database/reviews' });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to read review folders' });
   }
 });
 
-app.post('/api/projects', (req: Request, res: Response) => {
+app.post('/api/projects', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const { project } = req.body;
     if (!project || !project.id) {
       return res.status(400).json({ error: 'Valid project with id is required' });
     }
-    const saved = writeProjectToFolder(project);
+    const authCtx = authorizeOrInitFolderScope(req, res, String(project.id));
+    if (!authCtx) return;
+    const saved = writeProjectToFolder(project, { scope: authCtx.scope });
     return res.json({ project: saved });
   } catch (err: any) {
     const status = err?.statusCode || 500;
@@ -905,13 +1118,12 @@ app.post('/api/projects', (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/projects/:id/articles', (req: Request, res: Response) => {
+app.get('/api/projects/:id/articles', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const articlesFile = path.join(folderPath, 'articles.json');
     const raw: any[] = fs.existsSync(articlesFile)
       ? JSON.parse(fs.readFileSync(articlesFile, 'utf-8'))
@@ -931,14 +1143,16 @@ app.get('/api/projects/:id/articles', (req: Request, res: Response) => {
   }
 });
 
-app.put('/api/projects/:id', (req: Request, res: Response) => {
+app.put('/api/projects/:id', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { project } = req.body;
     if (!project) {
       return res.status(400).json({ error: 'Project payload is required' });
     }
-    const folderPath = findFolderForProjectId(projectId);
+    const authCtx = authorizeOrInitFolderScope(req, res, projectId);
+    if (!authCtx) return;
+    const folderPath = authCtx.folderPath;
     let existingArticles = Array.isArray(project.articles) ? project.articles : undefined;
     if (folderPath) {
       const artFile = path.join(folderPath, 'articles.json');
@@ -947,7 +1161,10 @@ app.put('/api/projects/:id', (req: Request, res: Response) => {
         existingArticles = diskArts;
       }
     }
-    const saved = writeProjectToFolder({ ...project, id: projectId, articles: existingArticles || [] }, { allowClearArticles: false });
+    const saved = writeProjectToFolder(
+      { ...project, id: projectId, articles: existingArticles || [] },
+      { allowClearArticles: false, scope: authCtx.scope }
+    );
     return res.json({ project: saved });
   } catch (err: any) {
     const status = err?.statusCode || 500;
@@ -955,13 +1172,12 @@ app.put('/api/projects/:id', (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/projects/:id/protocol-vault', (req: Request, res: Response) => {
+app.get('/api/projects/:id/protocol-vault', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     let vault = readProtocolVaultFile(folderPath);
     if (!vault) {
       const meta = safeReadJsonSync<any>(path.join(folderPath, 'project.json'));
@@ -983,7 +1199,7 @@ app.get('/api/projects/:id/protocol-vault', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/protocol-vault', express.text({ type: 'text/plain', limit: '5mb' }), (req: Request, res: Response) => {
+app.post('/api/projects/:id/protocol-vault', optionalAuth, express.text({ type: 'text/plain', limit: '5mb' }), (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     let bodyObj: any = req.body;
@@ -999,9 +1215,14 @@ app.post('/api/projects/:id/protocol-vault', express.text({ type: 'text/plain', 
       return res.status(400).json({ error: 'Protocol snapshot payload is required' });
     }
 
-    let folderPath = findFolderForProjectId(projectId);
+    const authCtx = authorizeOrInitFolderScope(req, res, projectId);
+    if (!authCtx) return;
+    let folderPath = authCtx.folderPath;
     if (!folderPath) {
-      const created = writeProjectToFolder({ ...incoming, id: projectId, articles: [] });
+      const created = writeProjectToFolder(
+        { ...incoming, id: projectId, articles: [] },
+        { scope: authCtx.scope }
+      );
       folderPath = findFolderForProjectId(projectId);
       if (!folderPath) {
         return res.json({ success: true, projectId, snapshot: extractProtocolSnapshot(created) });
@@ -1012,9 +1233,10 @@ app.post('/api/projects/:id/protocol-vault', express.text({ type: 'text/plain', 
     const diskMeta = safeReadJsonSync<any>(metaPath) || { id: projectId };
     const snap = extractProtocolSnapshot({ ...diskMeta, ...incoming, id: projectId });
     const allowReplace = Boolean(bodyObj?.allowReplace);
-    const mergedMeta = allowReplace
+    const mergedBase = allowReplace
       ? { ...diskMeta, ...snap }
       : { ...diskMeta, ...mergeProtocolSnapshotsPreservingData(snap, diskMeta) };
+    const mergedMeta = stampProjectOwnership(mergedBase, authCtx.scope, diskMeta);
 
     if (computeProtocolCompletenessScore(mergedMeta) >= computeProtocolCompletenessScore(diskMeta) || allowReplace) {
       if (diskMeta && fs.existsSync(metaPath)) {
@@ -1047,14 +1269,13 @@ app.post('/api/projects/:id/protocol-vault', express.text({ type: 'text/plain', 
   }
 });
 
-app.post('/api/projects/:id/protocol-vault/restore', (req: Request, res: Response) => {
+app.post('/api/projects/:id/protocol-vault/restore', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { revisionId, snapshot } = req.body || {};
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
 
     const vault = readProtocolVaultFile(folderPath);
     let targetSnapshot = snapshot || null;
@@ -1075,7 +1296,11 @@ app.post('/api/projects/:id/protocol-vault/restore', (req: Request, res: Respons
       forceCheckpoint: true,
     });
 
-    const restoredProject = applyProtocolSnapshotToProject(diskMeta, targetSnapshot, true);
+    const restoredProject = stampProjectOwnership(
+      applyProtocolSnapshotToProject(diskMeta, targetSnapshot, true),
+      authCtx.scope,
+      diskMeta
+    );
     writeJsonAtomicSync(metaPath, restoredProject);
     const updatedVault = saveProtocolVaultFile(folderPath, restoredProject, {
       reason: `Restored protocol checkpoint (${revisionId || 'imported'})`,
@@ -1093,7 +1318,7 @@ app.post('/api/projects/:id/protocol-vault/restore', (req: Request, res: Respons
   }
 });
 
-app.patch('/api/projects/:id/folder-name', (req: Request, res: Response) => {
+app.patch('/api/projects/:id/folder-name', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const rawFolderName = String(req.body?.folderName || '');
@@ -1104,10 +1329,9 @@ app.patch('/api/projects/:id/folder-name', (req: Request, res: Response) => {
       });
     }
 
-    const existingFolderPath = findFolderForProjectId(projectId);
-    if (!existingFolderPath || !fs.existsSync(existingFolderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const existingFolderPath = authCtx.folderPath;
 
     const metaPath = path.join(existingFolderPath, 'project.json');
     let meta: any = { id: projectId, title: projectId };
@@ -1119,7 +1343,7 @@ app.patch('/api/projects/:id/folder-name', (req: Request, res: Response) => {
 
     const saved = writeProjectToFolder(
       { ...meta, id: projectId, databaseFolderName: sanitized },
-      { allowClearArticles: false }
+      { allowClearArticles: false, scope: authCtx.scope }
     );
 
     return res.json({
@@ -1135,7 +1359,7 @@ app.patch('/api/projects/:id/folder-name', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/articles/bulk', (req: Request, res: Response) => {
+app.post('/api/projects/:id/articles/bulk', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { articles = [], sourceFileNames = [] } = req.body;
@@ -1143,29 +1367,27 @@ app.post('/api/projects/:id/articles/bulk', (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Articles array is required' });
     }
 
-    let folderPath = findFolderForProjectId(projectId);
+    const authCtx = authorizeOrInitFolderScope(req, res, projectId);
+    if (!authCtx) return;
+    let folderPath = authCtx.folderPath;
     if (!folderPath) {
       const folderName = buildReviewFolderName(projectId, projectId);
       folderPath = path.join(REVIEWS_DB_ROOT, folderName);
       ensureDir(folderPath);
       const fallbackMetaPath = path.join(folderPath, 'project.json');
       if (!fs.existsSync(fallbackMetaPath)) {
-        fs.writeFileSync(
-          fallbackMetaPath,
-          JSON.stringify(
-            {
-              id: projectId,
-              title: projectId,
-              subtitle: 'Systematic Literature Review Protocol',
-              databaseFolderName: folderName,
-              databaseFolderPath: `database/reviews/${folderName}`,
-              updatedAt: new Date().toISOString(),
-            },
-            null,
-            2
-          ),
-          'utf-8'
+        const ownedMeta = stampProjectOwnership(
+          {
+            id: projectId,
+            title: projectId,
+            subtitle: 'Systematic Literature Review Protocol',
+            databaseFolderName: folderName,
+            databaseFolderPath: `database/reviews/${folderName}`,
+            updatedAt: new Date().toISOString(),
+          },
+          authCtx.scope
         );
+        writeJsonAtomicSync(fallbackMetaPath, ownedMeta);
       }
     }
 
@@ -1258,18 +1480,35 @@ app.post('/api/projects/:id/articles/bulk', (req: Request, res: Response) => {
   }
 });
 
-app.put('/api/projects/:id/articles', (req: Request, res: Response) => {
+app.put('/api/projects/:id/articles', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { articles } = req.body;
     if (!Array.isArray(articles)) {
       return res.status(400).json({ error: 'Articles array is required' });
     }
-    let folderPath = findFolderForProjectId(projectId);
+    const authCtx = authorizeOrInitFolderScope(req, res, projectId);
+    if (!authCtx) return;
+    let folderPath = authCtx.folderPath;
     if (!folderPath) {
       const folderName = buildReviewFolderName(projectId, projectId);
       folderPath = path.join(REVIEWS_DB_ROOT, folderName);
       ensureDir(folderPath);
+      const fallbackMetaPath = path.join(folderPath, 'project.json');
+      if (!fs.existsSync(fallbackMetaPath)) {
+        const ownedMeta = stampProjectOwnership(
+          {
+            id: projectId,
+            title: projectId,
+            subtitle: 'Systematic Literature Review Protocol',
+            databaseFolderName: folderName,
+            databaseFolderPath: `database/reviews/${folderName}`,
+            updatedAt: new Date().toISOString(),
+          },
+          authCtx.scope
+        );
+        writeJsonAtomicSync(fallbackMetaPath, ownedMeta);
+      }
     }
 
     const articlesFile = path.join(folderPath, 'articles.json');
@@ -1347,15 +1586,14 @@ app.put('/api/projects/:id/articles', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/articles/bulk-remove', (req: Request, res: Response) => {
+app.post('/api/projects/:id/articles/bulk-remove', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { articleIds = [], mode = 'ids' } = req.body || {};
 
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Review sub-library folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
 
     const articlesFile = path.join(folderPath, 'articles.json');
     const existing: any[] = fs.existsSync(articlesFile)
@@ -1449,14 +1687,14 @@ app.post('/api/projects/:id/articles/bulk-remove', (req: Request, res: Response)
 // -------------------------------------------------------------
 app.post(
   '/api/projects/:id/articles/:articleId/pdf-upload',
+  optionalAuth,
   express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: '50mb' }),
-  (req: Request, res: Response) => {
+  (req: AuthRequest, res: Response) => {
     try {
       const { id: projectId, articleId } = req.params;
-      const folderPath = findFolderForProjectId(projectId);
-      if (!folderPath || !fs.existsSync(folderPath)) {
-        return res.status(404).json({ error: 'Partitioned review database folder not found' });
-      }
+      const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+      if (!authCtx) return;
+      const { folderPath } = authCtx;
       if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
         return res.status(400).json({ error: 'Empty PDF binary payload.' });
       }
@@ -1498,13 +1736,12 @@ app.post(
   }
 );
 
-app.get('/api/projects/:id/articles/:articleId/pdf', async (req: Request, res: Response) => {
+app.get('/api/projects/:id/articles/:articleId/pdf', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id: projectId, articleId } = req.params;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
 
     const articlesFile = path.join(folderPath, 'articles.json');
     const existing: any[] = safeReadJsonSync<any[]>(articlesFile) || [];
@@ -1544,14 +1781,13 @@ app.get('/api/projects/:id/articles/:articleId/pdf', async (req: Request, res: R
   }
 });
 
-app.post('/api/projects/:id/pdfs/export-summary', async (req: Request, res: Response) => {
+app.post('/api/projects/:id/pdfs/export-summary', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { articleIds = [], fetchRemoteIfMissing = false } = req.body || {};
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const articlesFile = path.join(folderPath, 'articles.json');
     const articles: any[] = safeReadJsonSync<any[]>(articlesFile) || [];
     const targetIds = Array.isArray(articleIds) && articleIds.length > 0 ? articleIds : articles.map((a) => a.id);
@@ -1596,7 +1832,7 @@ app.post('/api/projects/:id/pdfs/export-summary', async (req: Request, res: Resp
   }
 });
 
-app.post('/api/projects/:id/pdfs/export-zip', async (req: Request, res: Response) => {
+app.post('/api/projects/:id/pdfs/export-zip', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { articleIds = [], archiveName, fetchRemoteIfMissing = false } = req.body || {};
@@ -1604,10 +1840,9 @@ app.post('/api/projects/:id/pdfs/export-zip', async (req: Request, res: Response
       return res.status(400).json({ error: 'At least one articleId must be selected for bulk PDF export.' });
     }
 
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
 
     const articlesFile = path.join(folderPath, 'articles.json');
     const articles: any[] = safeReadJsonSync<any[]>(articlesFile) || [];
@@ -1654,13 +1889,12 @@ app.post('/api/projects/:id/pdfs/export-zip', async (req: Request, res: Response
 // -------------------------------------------------------------
 // Project Recovery, Multi-Database Provenance Restoration & PRISMA 2020 Reconciliation
 // -------------------------------------------------------------
-app.get('/api/projects/:id/recovery/state', (req: Request, res: Response) => {
+app.get('/api/projects/:id/recovery/state', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const project = assembleProjectFromFolder(folderPath);
     const state = getFullRecoveryState({ folderPath, project });
     return res.json({
@@ -1673,13 +1907,12 @@ app.get('/api/projects/:id/recovery/state', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/recovery/backup', (req: Request, res: Response) => {
+app.post('/api/projects/:id/recovery/backup', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { reason = 'Manual pre-reconciliation project snapshot', createdBy = 'Researcher' } = req.body || {};
     const manifest = createFullProjectBackup({
       folderPath,
@@ -1699,13 +1932,12 @@ app.post('/api/projects/:id/recovery/backup', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/recovery/rollback', (req: Request, res: Response) => {
+app.post('/api/projects/:id/recovery/rollback', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { backupId, actor = 'Researcher' } = req.body || {};
     if (!backupId || typeof backupId !== 'string') {
       return res.status(400).json({ error: 'backupId is required to roll back' });
@@ -1732,13 +1964,12 @@ app.post('/api/projects/:id/recovery/rollback', (req: Request, res: Response) =>
   }
 });
 
-app.post('/api/projects/:id/recovery/stage-export', async (req: Request, res: Response) => {
+app.post('/api/projects/:id/recovery/stage-export', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { exportFilename, databaseName = '', searchBatchId, searchDate, textContent, binaryBase64 } = req.body || {};
     if (!exportFilename || typeof exportFilename !== 'string') {
       return res.status(400).json({ error: 'exportFilename is required to stage a database export.' });
@@ -1767,13 +1998,12 @@ app.post('/api/projects/:id/recovery/stage-export', async (req: Request, res: Re
   }
 });
 
-app.patch('/api/projects/:id/recovery/stage-batch/:batchId', (req: Request, res: Response) => {
+app.patch('/api/projects/:id/recovery/stage-batch/:batchId', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const { id: projectId, batchId } = req.params;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { databaseName, searchBatchId, searchDate } = req.body || {};
     const project = assembleProjectFromFolder(folderPath);
     const { updatedBatch, state } = updateStagedBatchVerification({
@@ -1794,13 +2024,12 @@ app.patch('/api/projects/:id/recovery/stage-batch/:batchId', (req: Request, res:
   }
 });
 
-app.delete('/api/projects/:id/recovery/stage-batch/:batchId', (req: Request, res: Response) => {
+app.delete('/api/projects/:id/recovery/stage-batch/:batchId', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const { id: projectId, batchId } = req.params;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const existing = readStagingBatches(folderPath);
     const filtered = existing.filter((b) => b.batchId !== batchId);
     writeStagingBatches(folderPath, filtered);
@@ -1816,13 +2045,12 @@ app.delete('/api/projects/:id/recovery/stage-batch/:batchId', (req: Request, res
   }
 });
 
-app.post('/api/projects/:id/recovery/preview', (req: Request, res: Response) => {
+app.post('/api/projects/:id/recovery/preview', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { historicalLog } = req.body || {};
     const project = assembleProjectFromFolder(folderPath);
     const state = getFullRecoveryState({
@@ -1840,13 +2068,12 @@ app.post('/api/projects/:id/recovery/preview', (req: Request, res: Response) => 
   }
 });
 
-app.post('/api/projects/:id/recovery/prisma-log', (req: Request, res: Response) => {
+app.post('/api/projects/:id/recovery/prisma-log', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { historicalLog } = req.body || {};
     if (!historicalLog || typeof historicalLog !== 'object') {
       return res.status(400).json({ error: 'historicalLog object is required' });
@@ -1883,13 +2110,12 @@ app.post('/api/projects/:id/recovery/prisma-log', (req: Request, res: Response) 
   }
 });
 
-app.post('/api/projects/:id/recovery/apply', (req: Request, res: Response) => {
+app.post('/api/projects/:id/recovery/apply', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const project = assembleProjectFromFolder(folderPath);
     const approval = req.body || {};
     const result = applyServerReconciliation({
@@ -1938,13 +2164,12 @@ app.post('/api/projects/:id/recovery/apply', (req: Request, res: Response) => {
 // -------------------------------------------------------------
 // Authoritative Deterministic Fast Batch Screener & PRISMA 2020 Sync Endpoints
 // -------------------------------------------------------------
-app.get('/api/projects/:id/screening/state', (req: Request, res: Response) => {
+app.get('/api/projects/:id/screening/state', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Review sub-library folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const state = getScreeningStateForFolder(folderPath, projectId);
     return res.json({ projectId, ...state });
   } catch (err: any) {
@@ -1952,13 +2177,12 @@ app.get('/api/projects/:id/screening/state', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/screening/batch-run', async (req: Request, res: Response) => {
+app.post('/api/projects/:id/screening/batch-run', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Review sub-library folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const {
       mode = 'incremental',
       targetStage = 'final_included',
@@ -2014,13 +2238,12 @@ app.post('/api/projects/:id/screening/batch-run', async (req: Request, res: Resp
   }
 });
 
-app.post('/api/projects/:id/screening/manual-decision', async (req: Request, res: Response) => {
+app.post('/api/projects/:id/screening/manual-decision', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Review sub-library folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { articleId, decision, screeningStage, reason, reviewerNotes, clearManualOverride } = req.body || {};
     if (!articleId || !decision) {
       return res.status(400).json({ error: 'articleId and decision are required' });
@@ -2044,13 +2267,12 @@ app.post('/api/projects/:id/screening/manual-decision', async (req: Request, res
   }
 });
 
-app.post('/api/projects/:id/screening/reconcile', async (req: Request, res: Response) => {
+app.post('/api/projects/:id/screening/reconcile', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Review sub-library folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const { clearModifiedFlagsOnly = false } = req.body || {};
     const result = await reconcileServerScreening({
       folderPath,
@@ -2066,7 +2288,9 @@ app.post('/api/projects/:id/screening/reconcile', async (req: Request, res: Resp
 // -------------------------------------------------------------
 // Deleted Online Archive Permanently Eliminated (No Auto-Recovery)
 // -------------------------------------------------------------
-app.get('/api/projects/:id/deleted-online-articles', (req: Request, res: Response) => {
+app.get('/api/projects/:id/deleted-online-articles', optionalAuth, (req: AuthRequest, res: Response) => {
+  const authCtx = authorizeProjectFolderAccess(req, res, req.params.id);
+  if (!authCtx) return;
   return res.json({
     projectId: req.params.id,
     items: [],
@@ -2086,9 +2310,10 @@ app.post('/api/projects/:id/deleted-online-articles/restore', (_req: Request, re
   });
 });
 
-app.delete('/api/projects/:id/deleted-online-articles', (req: Request, res: Response) => {
-  const folderPath = findFolderForProjectId(req.params.id);
-  if (folderPath) clearDeletedOnlineArchiveFile(folderPath);
+app.delete('/api/projects/:id/deleted-online-articles', optionalAuth, (req: AuthRequest, res: Response) => {
+  const authCtx = authorizeProjectFolderAccess(req, res, req.params.id);
+  if (!authCtx) return;
+  clearDeletedOnlineArchiveFile(authCtx.folderPath);
   return res.json({
     success: true,
     projectId: req.params.id,
@@ -2100,13 +2325,12 @@ app.delete('/api/projects/:id/deleted-online-articles', (req: Request, res: Resp
 // -------------------------------------------------------------
 // Workflow 2 & 3 Persistent Search Sessions & Stage A Canonical Import
 // -------------------------------------------------------------
-app.get('/api/projects/:id/online-search-sessions', (req: Request, res: Response) => {
+app.get('/api/projects/:id/online-search-sessions', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath) || !isFolderInsideReviewsRoot(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const sessions = readSearchSessionsFile(folderPath);
     return res.json({ projectId, sessions });
   } catch (err: any) {
@@ -2114,17 +2338,16 @@ app.get('/api/projects/:id/online-search-sessions', (req: Request, res: Response
   }
 });
 
-app.post('/api/projects/:id/online-search-sessions', (req: Request, res: Response) => {
+app.post('/api/projects/:id/online-search-sessions', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const session = req.body?.session;
     if (!session || !session.id) {
       return res.status(400).json({ error: 'Valid session object with id is required' });
     }
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath) || !isFolderInsideReviewsRoot(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const existing = readSearchSessionsFile(folderPath);
     const nowIso = new Date().toISOString();
     const idx = existing.findIndex((s: any) => s?.id === session.id);
@@ -2170,14 +2393,13 @@ app.post('/api/projects/:id/online-search-sessions', (req: Request, res: Respons
   }
 });
 
-app.delete('/api/projects/:id/online-search-sessions/:sessionId', (req: Request, res: Response) => {
+app.delete('/api/projects/:id/online-search-sessions/:sessionId', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const sessionId = req.params.sessionId;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath) || !isFolderInsideReviewsRoot(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const existing = readSearchSessionsFile(folderPath);
     const nextSessions = existing.filter((s: any) => s?.id !== sessionId);
     writeSearchSessionsFile(folderPath, nextSessions);
@@ -2193,13 +2415,12 @@ app.delete('/api/projects/:id/online-search-sessions/:sessionId', (req: Request,
   }
 });
 
-app.delete('/api/projects/:id/online-search-sessions', (req: Request, res: Response) => {
+app.delete('/api/projects/:id/online-search-sessions', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath) || !isFolderInsideReviewsRoot(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
     const existing = readSearchSessionsFile(folderPath);
     writeSearchSessionsFile(folderPath, []);
     return res.json({
@@ -2213,7 +2434,7 @@ app.delete('/api/projects/:id/online-search-sessions', (req: Request, res: Respo
   }
 });
 
-app.post('/api/projects/:id/articles/import-retrieved', (req: Request, res: Response) => {
+app.post('/api/projects/:id/articles/import-retrieved', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const {
@@ -2229,10 +2450,9 @@ app.post('/api/projects/:id/articles/import-retrieved', (req: Request, res: Resp
       return res.status(400).json({ error: 'Non-empty items array is required for Workflow 3 import' });
     }
 
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath) || !isFolderInsideReviewsRoot(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
 
     const articlesFile = path.join(folderPath, 'articles.json');
     const diskArticles: any[] = safeReadJsonSync<any[]>(articlesFile) || [];
@@ -2244,30 +2464,17 @@ app.post('/api/projects/:id/articles/import-retrieved', (req: Request, res: Resp
     const normOaId = (o?: string) => (o ? String(o).toLowerCase().trim() : '');
 
     // Build Stage A canonical index from active library (never blocked or restricted by PRISMA rules)
+    // Strict duplicate rule: requires BOTH identical normalized DOI AND all normalized title words matching.
     const canonicalList: any[] = diskArticles.map((a) => ({ ...a, projectId }));
     const preExistingIndices = new Set<number>(canonicalList.map((_, i) => i));
     const idxById = new Map<string, number>();
-    const idxByDoi = new Map<string, number>();
-    const idxByPmid = new Map<string, number>();
-    const idxByOaId = new Map<string, number>();
-    const idxByTitleYear = new Map<string, number>();
-    const idxByTitle = new Map<string, number>();
+    const idxByStrictKey = new Map<string, number>();
 
     const registerCanonicalIndex = (idx: number, art: any) => {
       if (art?.id) idxById.set(String(art.id), idx);
       if (art?.isDuplicate) return;
-      const dk = normDoi(art?.doi);
-      const pk = normPmid(art?.pmid);
-      const ok = normOaId(art?.openAlexId);
-      const tk = normTitle(art?.title);
-      const yr = art?.year ? String(art.year) : '';
-      if (dk && !idxByDoi.has(dk)) idxByDoi.set(dk, idx);
-      if (pk && !idxByPmid.has(pk)) idxByPmid.set(pk, idx);
-      if (ok && !idxByOaId.has(ok)) idxByOaId.set(ok, idx);
-      if (tk.length > 10 && yr && !idxByTitleYear.has(`${tk}::${yr}`)) {
-        idxByTitleYear.set(`${tk}::${yr}`, idx);
-      }
-      if (tk.length > 16 && !idxByTitle.has(tk)) idxByTitle.set(tk, idx);
+      const sk = buildStrictDuplicateKey(art);
+      if (sk && !idxByStrictKey.has(sk)) idxByStrictKey.set(sk, idx);
     };
 
     canonicalList.forEach((art, idx) => registerCanonicalIndex(idx, art));
@@ -2284,26 +2491,18 @@ app.post('/api/projects/:id/articles/import-retrieved', (req: Request, res: Resp
       byDatabase[incomingDb] = (byDatabase[incomingDb] || 0) + 1;
 
       const dk = normDoi(rawItem.doi);
-      const pk = normPmid(rawItem.pmid);
-      const ok = normOaId(rawItem.openAlexId);
-      const tk = normTitle(rawItem.title);
-      const yr = rawItem.year ? String(rawItem.year) : '';
+      const strictKey = buildStrictDuplicateKey(rawItem);
 
       let matchedIdx: number | undefined =
         (rawItem.id && idxById.get(String(rawItem.id))) ??
-        (dk ? idxByDoi.get(dk) : undefined) ??
-        (pk ? idxByPmid.get(pk) : undefined) ??
-        (ok ? idxByOaId.get(ok) : undefined) ??
-        (tk.length > 10 && yr ? idxByTitleYear.get(`${tk}::${yr}`) : undefined) ??
-        (tk.length > 16 ? idxByTitle.get(tk) : undefined);
+        (strictKey ? idxByStrictKey.get(strictKey) : undefined);
 
-      const matchedBy: 'doi' | 'pmid' | 'title_year' | 'title' | 'new_record' = dk
-        ? 'doi'
-        : pk
-        ? 'pmid'
-        : tk.length > 10 && yr
-        ? 'title_year'
-        : 'title';
+      const matchedBy: 'strict_doi_and_title' | 'id' | 'new_record' =
+        rawItem.id && idxById.has(String(rawItem.id))
+          ? 'id'
+          : strictKey && idxByStrictKey.has(strictKey)
+          ? 'strict_doi_and_title'
+          : 'new_record';
 
       const sourceRecordEntry = {
         id: `${String(rawItem.id || incomingDb)}::${incomingDb.toLowerCase()}`,
@@ -2413,11 +2612,7 @@ app.post('/api/projects/:id/articles/import-retrieved', (req: Request, res: Resp
         canonicalList.unshift(newCanonical);
         // Re-index existing maps shifted by unshift
         idxById.clear();
-        idxByDoi.clear();
-        idxByPmid.clear();
-        idxByOaId.clear();
-        idxByTitleYear.clear();
-        idxByTitle.clear();
+        idxByStrictKey.clear();
         const shiftedPreExisting = new Set<number>();
         preExistingIndices.forEach((oldIdx) => shiftedPreExisting.add(oldIdx + 1));
         preExistingIndices.clear();
@@ -2512,12 +2707,19 @@ app.post('/api/projects/:id/articles/import-retrieved', (req: Request, res: Resp
   }
 });
 
-app.delete('/api/projects/:id', (req: Request, res: Response) => {
+app.delete('/api/projects/:id', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
+    const scope = resolveServerWorkspaceScope(req);
+    if (scope.type === 'none') {
+      return res.status(401).json({ error: 'Authentication or valid X-Workspace-Id header is required.' });
+    }
     const folderPath = findFolderForProjectId(projectId);
     let deletedFolderPath = '';
     if (folderPath && fs.existsSync(folderPath)) {
+      if (!canAccessProjectFolder(folderPath, scope)) {
+        return res.status(403).json({ error: 'Forbidden: You do not have permission to delete this review folder.' });
+      }
       deletedFolderPath = path.relative(__dirname, folderPath).replace(/\\/g, '/');
       fs.rmSync(folderPath, { recursive: true, force: true });
     }
@@ -2546,18 +2748,35 @@ function writeWorkbenchStateFile(folderPath: string, state: any) {
   fs.writeFileSync(wbPath, JSON.stringify(state, null, 2), 'utf-8');
 }
 
-app.put('/api/projects/:id/workbench-state', (req: Request, res: Response) => {
+app.put('/api/projects/:id/workbench-state', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const { workbenchState, replace = false } = req.body || {};
     if (!workbenchState || typeof workbenchState !== 'object') {
       return res.status(400).json({ error: 'Valid workbenchState payload is required' });
     }
-    let folderPath = findFolderForProjectId(projectId);
+    const authCtx = authorizeOrInitFolderScope(req, res, projectId);
+    if (!authCtx) return;
+    let folderPath = authCtx.folderPath;
     if (!folderPath) {
       const folderName = buildReviewFolderName(projectId, projectId);
       folderPath = path.join(REVIEWS_DB_ROOT, folderName);
       ensureDir(folderPath);
+      const fallbackMetaPath = path.join(folderPath, 'project.json');
+      if (!fs.existsSync(fallbackMetaPath)) {
+        const ownedMeta = stampProjectOwnership(
+          {
+            id: projectId,
+            title: projectId,
+            subtitle: 'Systematic Literature Review Protocol',
+            databaseFolderName: folderName,
+            databaseFolderPath: `database/reviews/${folderName}`,
+            updatedAt: new Date().toISOString(),
+          },
+          authCtx.scope
+        );
+        writeJsonAtomicSync(fallbackMetaPath, ownedMeta);
+      }
     }
 
     const savedAt = new Date().toISOString();
@@ -2604,7 +2823,7 @@ app.put('/api/projects/:id/workbench-state', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/projects/:id/workbench-reset', (req: Request, res: Response) => {
+app.post('/api/projects/:id/workbench-reset', optionalAuth, (req: AuthRequest, res: Response) => {
   try {
     const projectId = req.params.id;
     const {
@@ -2614,10 +2833,9 @@ app.post('/api/projects/:id/workbench-reset', (req: Request, res: Response) => {
       articleIds = [],
     } = req.body || {};
 
-    const folderPath = findFolderForProjectId(projectId);
-    if (!folderPath || !fs.existsSync(folderPath)) {
-      return res.status(404).json({ error: 'Partitioned review database folder not found' });
-    }
+    const authCtx = authorizeProjectFolderAccess(req, res, projectId);
+    if (!authCtx) return;
+    const { folderPath } = authCtx;
 
     const savedAt = new Date().toISOString();
     const currentWb = readWorkbenchStateFile(folderPath);
@@ -2891,9 +3109,11 @@ function loadProjectSnapshotFromFolder(projectId: string) {
   return { folderPath, project, articles };
 }
 
-app.get('/api/quant-synthesis/:projectId/state', async (req: Request, res: Response) => {
+app.get('/api/quant-synthesis/:projectId/state', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const result = await runPythonQuantEngine({ action: 'load_state', projectId });
     return res.json(result);
   } catch (err: any) {
@@ -2901,9 +3121,11 @@ app.get('/api/quant-synthesis/:projectId/state', async (req: Request, res: Respo
   }
 });
 
-app.post('/api/quant-synthesis/:projectId/analyze', async (req: Request, res: Response) => {
+app.post('/api/quant-synthesis/:projectId/analyze', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const body = req.body || {};
     const disk = loadProjectSnapshotFromFolder(projectId);
     const project = body.project || disk.project || { id: projectId };
@@ -2954,9 +3176,11 @@ app.post('/api/quant-synthesis/:projectId/analyze', async (req: Request, res: Re
   }
 });
 
-app.post('/api/quant-synthesis/:projectId/records', async (req: Request, res: Response) => {
+app.post('/api/quant-synthesis/:projectId/records', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const { record, actor = 'researcher' } = req.body || {};
     if (!record) {
       return res.status(400).json({ error: 'Study extraction record is required' });
@@ -2973,9 +3197,11 @@ app.post('/api/quant-synthesis/:projectId/records', async (req: Request, res: Re
   }
 });
 
-app.post('/api/quant-synthesis/:projectId/import-dataset', async (req: Request, res: Response) => {
+app.post('/api/quant-synthesis/:projectId/import-dataset', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const { records = [], actor = 'researcher' } = req.body || {};
     const result = await runPythonQuantEngine({
       action: 'import_dataset',
@@ -2989,9 +3215,11 @@ app.post('/api/quant-synthesis/:projectId/import-dataset', async (req: Request, 
   }
 });
 
-app.get('/api/quant-synthesis/:projectId/audit', async (req: Request, res: Response) => {
+app.get('/api/quant-synthesis/:projectId/audit', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const result = await runPythonQuantEngine({ action: 'get_audit', projectId });
     return res.json(result);
   } catch (err: any) {
@@ -3024,9 +3252,11 @@ function syncProtocolToWorkbenchFile(projectId: string, protocol: any) {
   writeWorkbenchStateFile(folderPath, nextWb);
 }
 
-app.get('/api/protocols/:projectId', async (req: Request, res: Response) => {
+app.get('/api/protocols/:projectId', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const disk = loadProjectSnapshotFromFolder(projectId);
     const result = await runPythonQuantEngine({ action: 'load_protocol', projectId });
     let protocol = result.protocol;
@@ -3061,9 +3291,11 @@ app.get('/api/protocols/:projectId', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/protocols/:projectId/generate-step', async (req: Request, res: Response) => {
+app.post('/api/protocols/:projectId/generate-step', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const body = req.body || {};
     const disk = loadProjectSnapshotFromFolder(projectId);
     const project = body.project || disk.project || { id: projectId };
@@ -3117,9 +3349,11 @@ app.post('/api/protocols/:projectId/generate-step', async (req: Request, res: Re
   }
 });
 
-app.post('/api/protocols/:projectId/validate', async (req: Request, res: Response) => {
+app.post('/api/protocols/:projectId/validate', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const body = req.body || {};
     const disk = loadProjectSnapshotFromFolder(projectId);
     const articles = Array.isArray(body.articles) && body.articles.length > 0 ? body.articles : disk.articles;
@@ -3135,9 +3369,11 @@ app.post('/api/protocols/:projectId/validate', async (req: Request, res: Respons
   }
 });
 
-app.post('/api/protocols/:projectId/save', async (req: Request, res: Response) => {
+app.post('/api/protocols/:projectId/save', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const body = req.body || {};
     const disk = loadProjectSnapshotFromFolder(projectId);
     const articles = Array.isArray(body.articles) && body.articles.length > 0 ? body.articles : disk.articles;
@@ -3156,9 +3392,11 @@ app.post('/api/protocols/:projectId/save', async (req: Request, res: Response) =
   }
 });
 
-app.post('/api/protocols/:projectId/approve', async (req: Request, res: Response) => {
+app.post('/api/protocols/:projectId/approve', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const body = req.body || {};
     const disk = loadProjectSnapshotFromFolder(projectId);
     const articles = Array.isArray(body.articles) && body.articles.length > 0 ? body.articles : disk.articles;
@@ -3177,9 +3415,11 @@ app.post('/api/protocols/:projectId/approve', async (req: Request, res: Response
   }
 });
 
-app.post('/api/protocols/:projectId/restore-version', async (req: Request, res: Response) => {
+app.post('/api/protocols/:projectId/restore-version', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const { versionId, actor = 'Researcher' } = req.body || {};
     if (!versionId) {
       return res.status(400).json({ error: 'versionId is required' });
@@ -3197,9 +3437,11 @@ app.post('/api/protocols/:projectId/restore-version', async (req: Request, res: 
   }
 });
 
-app.post('/api/protocols/:projectId/activate', async (req: Request, res: Response) => {
+app.post('/api/protocols/:projectId/activate', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { projectId } = req.params;
+    const authCtx = authorizeQuantOrProtocolScope(req, res, projectId);
+    if (!authCtx) return;
     const body = req.body || {};
     const disk = loadProjectSnapshotFromFolder(projectId);
     const protocol = body.protocol;
@@ -5321,26 +5563,23 @@ app.get('/api/online/search', async (req: Request, res: Response) => {
     });
 
     // Build output items:
-    // 1. Always deduplicate identical duplicates within the *same* database.
-    // 2. When multiple databases ran AND preserveCrossDbDuplicates is true, KEEP cross-database duplicates and annotate them explicitly for PRISMA!
+    // 1. Deduplicate identical duplicates within the *same* database ONLY when BOTH normalized DOI AND all title words match.
+    // 2. When multiple databases ran AND preserveCrossDbDuplicates is true, KEEP cross-database strict duplicates and annotate them explicitly for PRISMA!
     const finalItems: any[] = [];
     const seenSameDb = new Set<string>();
     const canonicalByPaperKey = new Map<string, any>();
     let crossDbDuplicateCount = 0;
 
     for (const item of rawAllItems) {
-      const doiKey = item.doi ? `doi:${item.doi.toLowerCase().trim()}` : '';
-      const normTitle = (item.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const titleKey = normTitle.length > 10 ? `title:${normTitle}` : '';
+      const strictKey = buildStrictDuplicateKey(item);
       const dbPrefix = `${(item.sourceDatabase || 'unknown').toLowerCase()}::`;
 
-      if ((doiKey && seenSameDb.has(dbPrefix + doiKey)) || (titleKey && seenSameDb.has(dbPrefix + titleKey))) {
+      if (strictKey && seenSameDb.has(dbPrefix + strictKey)) {
         continue;
       }
-      if (doiKey) seenSameDb.add(dbPrefix + doiKey);
-      if (titleKey) seenSameDb.add(dbPrefix + titleKey);
+      if (strictKey) seenSameDb.add(dbPrefix + strictKey);
 
-      const canonical = (doiKey && canonicalByPaperKey.get(doiKey)) || (titleKey && canonicalByPaperKey.get(titleKey));
+      const canonical = strictKey ? canonicalByPaperKey.get(strictKey) : undefined;
 
       if (canonical && canonical.sourceDatabase !== item.sourceDatabase) {
         crossDbDuplicateCount++;
@@ -5366,11 +5605,10 @@ app.get('/api/online/search', async (req: Request, res: Response) => {
           ...item,
           isCrossDbDuplicate: true,
           duplicateMatchedDatabases: [canonical.sourceDatabase, item.sourceDatabase],
-          duplicateNote: `Duplicate across databases: also indexed in ${canonical.sourceDatabase}`,
+          duplicateNote: `Strict duplicate across databases (matching DOI + all title words): also indexed in ${canonical.sourceDatabase}`,
         });
       } else {
-        if (doiKey) canonicalByPaperKey.set(doiKey, item);
-        if (titleKey) canonicalByPaperKey.set(titleKey, item);
+        if (strictKey) canonicalByPaperKey.set(strictKey, item);
         finalItems.push(item);
       }
     }
@@ -5754,9 +5992,15 @@ function evaluateArticleLocally(article: any, criteria: any) {
   const violatedExclusions: string[] = [];
   let inclusionHits = 0;
 
-  if (!geoAssessment.isEligible) {
+  const isServerPlaceholderValue = (val?: string) =>
+    !val ||
+    /^\s*(?:|global|globally|worldwide|all\s+countries|all\s+regions|any|any\s+region|international|no\s+geographic\s+restriction|unrestricted|unspecified|not\s+specified|none|n\/a|na|not\s+applicable|all\s+years|target\s+subject\s+or\s+problem\s+domain|technology\s+or\s+intervention\s+under\s+review|baseline,\s*control,\s*or\s+alternative\s+approach|synthesized\s+findings\s+and\s+performance\s+metrics|operational\s+or\s+empirical\s+research\s+setting|main\s+population\s*\/\s*target\s+domain|core\s+intervention\s*\/\s+methodology|comparator\s*\/\s+baseline\s+condition|primary\s+outcome\s*\/\s+evaluation\s+metric|study\s+setting\s*\/\s+geographic\s*&\s*temporal\s+context)\s*$/i.test(
+      String(val).trim()
+    );
+
+  if (!geoAssessment.isEligible && geoAssessment.isStrictGeographicScope && geoAssessment.detectedScale !== 'unspecified') {
     violatedExclusions.push(
-      `Wrong Study Area (${geoAssessment.detectedScaleLabel}): ${geoAssessment.interpretiveSummary}`
+      `Does Not Fulfill PRISMA Protocol (${geoAssessment.detectedScaleLabel}): ${geoAssessment.interpretiveSummary}`
     );
   } else if (geoAssessment.detectedScale !== 'unspecified') {
     metInclusions.push(
@@ -5765,18 +6009,21 @@ function evaluateArticleLocally(article: any, criteria: any) {
   }
 
   for (const crit of inclusionCriteria) {
-    const isGeoCrit = /\b(geo|geography|geographic|geographical|location|region|area|study\s*area|study\s*site|setting|context|country|countries|nation|zonal|woreda|watershed|catchment|basin|place)\b/i.test(
+    const isGeoCrit = /\b(geo|geography|geographic|geographical|location|region|area|study\s*area|study\s*site|country|countries|nation|zonal|woreda|watershed|catchment|basin|place)\b/i.test(
       `${crit.dimension || ''} ${crit.includeRule || ''} ${crit.excludeRule || ''}`
     );
 
     if (isGeoCrit) {
+      if (!geoAssessment.isStrictGeographicScope || geoAssessment.detectedScale === 'unspecified') {
+        continue;
+      }
       if (geoAssessment.isEligible && geoAssessment.isGeographicConfirmed) {
         inclusionHits++;
         metInclusions.push(
           `${crit.dimension || 'Geographic Eligibility'}: ${geoAssessment.verdictLabel} (${geoAssessment.primaryPlaceLabel})`
         );
       } else if (!geoAssessment.isEligible) {
-        if (!violatedExclusions.some((v) => v.toLowerCase().includes('wrong study area'))) {
+        if (!violatedExclusions.some((v) => v.toLowerCase().includes('does not fulfill prisma protocol'))) {
           violatedExclusions.push(`${crit.dimension || 'Geographic Eligibility'}: ${geoAssessment.interpretiveSummary}`);
         }
       }
@@ -5846,21 +6093,47 @@ function evaluateArticleLocally(article: any, criteria: any) {
     }
   }
 
-  const picoc = projectLike.picoc || {};
+  const rawFrameworkMap: Record<string, any> = {
+    ...(projectLike.picoc || {}),
+    ...(projectLike.frameworkFields || {}),
+  };
   let picocMatches = 0;
-  for (const [key, val] of Object.entries(picoc)) {
+  for (const [key, val] of Object.entries(rawFrameworkMap)) {
+    const strVal = String(val || '');
+    if (isServerPlaceholderValue(strVal)) continue;
     const isGeoDim = key === 'context' || key === 'setting';
-    if (isGeoDim && geoAssessment.isStrictGeographicScope) {
+    if (isGeoDim && geoAssessment.isStrictGeographicScope && geoAssessment.detectedScale !== 'unspecified') {
       if (geoAssessment.isEligible && geoAssessment.isGeographicConfirmed) {
         picocMatches++;
-        metInclusions.push(`PICOC (${key}): ${geoAssessment.detectedScaleLabel} (${geoAssessment.primaryPlaceLabel})`);
+        metInclusions.push(`Framework (${key}): ${geoAssessment.detectedScaleLabel} (${geoAssessment.primaryPlaceLabel})`);
       }
       continue;
     }
-    const ruleMatch = evaluateRuleWithPhraseInterconnection(String(val || ''), articleNormText, articleNormSentences);
+    const ruleMatch = evaluateRuleWithPhraseInterconnection(strVal, articleNormText, articleNormSentences);
     if (ruleMatch.isMatched) {
       picocMatches++;
-      metInclusions.push(`PICOC (${key}): ${ruleMatch.reason}`);
+      metInclusions.push(`Framework (${key}): ${ruleMatch.reason}`);
+    }
+  }
+
+  let protocolMatches = 0;
+  for (const rq of projectLike.researchQuestions || []) {
+    const rqText = `${rq?.question || ''} ${rq?.mainEvidenceToCollect || ''}`.trim();
+    if (isServerPlaceholderValue(rqText)) continue;
+    const rqMatch = evaluateRuleWithPhraseInterconnection(rqText, articleNormText, articleNormSentences);
+    if (rqMatch.isMatched) {
+      protocolMatches++;
+      metInclusions.push(`Protocol ${rq?.code || 'RQ'}: ${rqMatch.reason}`);
+    }
+  }
+  const serverScopeFocus = [projectLike.methodologyFocus, projectLike.scope]
+    .filter((v) => !isServerPlaceholderValue(v) && !/^prisma\s+2020\s+systematic\s+review/i.test(String(v || '').trim()))
+    .join(' ');
+  if (serverScopeFocus.trim()) {
+    const scopeMatch = evaluateRuleWithPhraseInterconnection(serverScopeFocus, articleNormText, articleNormSentences);
+    if (scopeMatch.isMatched) {
+      protocolMatches++;
+      metInclusions.push(`Protocol Scope & Methodology: ${scopeMatch.reason}`);
     }
   }
 
@@ -5877,43 +6150,25 @@ function evaluateArticleLocally(article: any, criteria: any) {
       decision: 'exclude',
       confidenceScore: Math.min(97, 88 + violatedExclusions.length * 3),
       primaryReason: violatedExclusions[0],
-      detailedExplanation: `Excluded by Eligibility Criteria: ${violatedExclusions.join('; ')}`,
+      detailedExplanation: `Does not fulfill PRISMA protocol & eligibility criteria: ${violatedExclusions.join('; ')}`,
       metInclusions,
       violatedExclusions,
       pageEvidence:
         geoEvidenceItems.length > 0 && !geoAssessment.isEligible
           ? geoEvidenceItems
-          : [{ pageNumber: 1, section: 'Eligibility & Concept Screening', exactQuote: (conceptAlignment.evidenceQuote || article?.abstract || article?.title || '').slice(0, 160), relevance: 'Violated exclusion criterion.' }],
+          : [{ pageNumber: 1, section: 'Eligibility & Concept Screening', exactQuote: (conceptAlignment.evidenceQuote || article?.abstract || article?.title || '').slice(0, 160), relevance: 'Violated PRISMA protocol criterion.' }],
       operationalLatencyFound: hasLatency,
       geographicAssessment: geoAssessment,
       conceptAlignment,
     };
   }
 
-  if (geoAssessment.isStrictGeographicScope && !geoAssessment.isGeographicConfirmed) {
-    return {
-      decision: 'uncertain',
-      confidenceScore: 70,
-      primaryReason: `Study Area Unspecified: Protocol requires "${geoAssessment.targetTerms.slice(0, 3).join(', ') || projectLike.geographicEligibility}" — verify study location in full text.`,
-      detailedExplanation: geoAssessment.interpretiveSummary,
-      metInclusions,
-      violatedExclusions: [],
-      pageEvidence:
-        geoEvidenceItems.length > 0
-          ? geoEvidenceItems
-          : [{ pageNumber: 1, section: 'Geographic Verification Needed', exactQuote: (article?.abstract || article?.title || '').slice(0, 150), relevance: geoAssessment.interpretiveSummary }],
-      operationalLatencyFound: hasLatency,
-      geographicAssessment: geoAssessment,
-      conceptAlignment,
-    };
-  }
-
-  if (inclusionHits >= 1 || (inclusionCriteria.length === 0 && picocMatches >= 1)) {
+  if (inclusionHits >= 1 || (inclusionCriteria.length === 0 && (picocMatches >= 1 || protocolMatches >= 1 || conceptAlignment.pillarsMatchedCount >= 2))) {
     return {
       decision: 'include',
-      confidenceScore: Math.min(97, 80 + inclusionHits * 4 + picocMatches * 3 + conceptAlignment.pillarsMatchedCount * 2),
-      primaryReason: `Meets Eligibility Criteria (${inclusionHits}/${Math.max(inclusionCriteria.length, 1)} rules · ${picocMatches} PICOC · ${conceptAlignment.pillarsMatchedCount}/4 concept pillars).`,
-      detailedExplanation: `Article satisfies eligibility rules (${metInclusions.slice(0, 4).join(' | ')}).`,
+      confidenceScore: Math.min(97, 80 + inclusionHits * 4 + picocMatches * 3 + protocolMatches * 2 + conceptAlignment.pillarsMatchedCount * 2),
+      primaryReason: `Fulfills Protocol & Framework Criteria (${inclusionHits}/${Math.max(inclusionCriteria.length, 1)} rules · ${picocMatches} Framework · ${protocolMatches} Protocol · ${conceptAlignment.pillarsMatchedCount}/4 concept pillars).`,
+      detailedExplanation: `Article satisfies Protocol & Framework eligibility rules (${metInclusions.slice(0, 4).join(' | ')}).`,
       metInclusions,
       violatedExclusions: [],
       pageEvidence:
@@ -5929,8 +6184,8 @@ function evaluateArticleLocally(article: any, criteria: any) {
   return {
     decision: 'uncertain',
     confidenceScore: 70,
-    primaryReason: 'Insufficient interconnected Eligibility Criteria phrase match in title/abstract; marked UNCERTAIN for full-text verification.',
-    detailedExplanation: 'Requires manual or full-text check against explicit Eligibility Criteria.',
+    primaryReason: 'Insufficient interconnected Protocol & Framework phrase match in title/abstract; marked UNCERTAIN for full-text verification.',
+    detailedExplanation: 'Requires manual or full-text check against explicit Protocol & Framework Eligibility Criteria.',
     metInclusions,
     violatedExclusions: [],
     pageEvidence: [{ pageNumber: 1, section: 'Abstract', exactQuote: (article?.abstract || article?.title || '').slice(0, 140), relevance: 'Pending full-text eligibility check.' }],
@@ -6099,7 +6354,7 @@ Full Text / Extracted Pages / Sections:
 """${article.fullText || pagesSummary || article.contentSnippet || 'Full text not yet attached; screening on title & abstract.'}"""
 
 CRITICAL ELIGIBILITY RULES (ALL DISCIPLINES):
-1. Geographic Boundary: If the project targets a specific country, region, zone, woreda, or watershed (or excludes specific countries/regions), and this article's primary studied place falls outside that target geography or inside an excluded country/region, you MUST decide "exclude" citing "Wrong Study Area". Distinguish actual study sites from background literature citations.
+1. Protocol & Framework Boundary: If the project explicitly targets a specific country, region, zone, woreda, or watershed (or excludes specific countries/regions) — NOT Global/Unspecified — and this article's primary studied place conflicts with that target boundary, you MUST decide "exclude" citing "Does Not Fulfill PRISMA Protocol". Do NOT exclude or mark uncertain when geographic location is Global or Unspecified.
 2. Interconnected Compound Phrase Coherence: Do NOT include articles based on isolated single words (e.g., matching "erosion", "susceptibility", "factors", or "models" alone for a "Gully Erosion Susceptibility" review). Verify the interconnected target case WITH its methodology, conditioning factors/variables, models, and validation.
 
 Return a JSON object:
@@ -6126,29 +6381,23 @@ Return a JSON object:
     if (aiText) {
       const parsed = JSON.parse(aiText);
       let finalResponse: any;
-      if (!geoAssessment?.isEligible || localResult.decision === 'exclude') {
+      const strictGeoViolation =
+        geoAssessment?.isStrictGeographicScope &&
+        geoAssessment?.detectedScale !== 'unspecified' &&
+        !geoAssessment?.isEligible;
+      if (strictGeoViolation || localResult.decision === 'exclude') {
         finalResponse = {
           ...parsed,
           decision: 'exclude',
           confidenceScore: Math.max(parsed.confidenceScore || 90, localResult.confidenceScore),
-          primaryReason: !geoAssessment?.isEligible
-            ? `Wrong Study Area (${geoAssessment?.detectedScaleLabel}): ${geoAssessment?.interpretiveSummary}`
+          primaryReason: strictGeoViolation
+            ? `Does Not Fulfill PRISMA Protocol (${geoAssessment?.detectedScaleLabel}): ${geoAssessment?.interpretiveSummary}`
             : localResult.primaryReason,
           violatedExclusions: Array.from(
             new Set([...(localResult.violatedExclusions || []), ...(parsed.violatedExclusions || [])])
           ),
           pageEvidence:
             (localResult.pageEvidence || []).length > 0 ? localResult.pageEvidence : parsed.pageEvidence || [],
-          geographicAssessment: geoAssessment,
-          conceptAlignment,
-          decisionFingerprint: fingerprint,
-          promptVersion: DETERMINISTIC_PROMPT_VERSION,
-        };
-      } else if (geoAssessment?.isStrictGeographicScope && !geoAssessment?.isGeographicConfirmed && parsed.decision === 'include') {
-        finalResponse = {
-          ...parsed,
-          decision: 'uncertain',
-          primaryReason: localResult.primaryReason,
           geographicAssessment: geoAssessment,
           conceptAlignment,
           decisionFingerprint: fingerprint,
@@ -6993,7 +7242,7 @@ Provide an authoritative, scholarly response with direct reference to the eviden
 // -------------------------------------------------------------
 // Rescan Active Corpus with Query Q&A (Fast Batch Screener & Core SLR Modules)
 // -------------------------------------------------------------
-app.post('/api/ai/rescan-qa', async (req: Request, res: Response) => {
+app.post('/api/ai/rescan-qa', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const {
       projectId,
@@ -7006,13 +7255,21 @@ app.post('/api/ai/rescan-qa', async (req: Request, res: Response) => {
       persist = true,
     } = req.body || {};
 
+    const scope = resolveServerWorkspaceScope(req);
+    const rawFolderPath = projectId ? findFolderForProjectId(String(projectId)) : null;
+    if (rawFolderPath && (scope.type === 'none' || !canAccessProjectFolder(rawFolderPath, scope))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this review folder.' });
+    }
+
     const cleanQuery = String(query || '').trim();
     if (!cleanQuery) {
       return res.status(400).json({ error: 'A Q&A query prompt is required to rescan.' });
     }
 
     let corpus: any[] = Array.isArray(incomingArticles) ? incomingArticles : [];
-    const folderPath = projectId ? findFolderForProjectId(String(projectId)) : null;
+    const folderPath = rawFolderPath && scope.type !== 'none' && canAccessProjectFolder(rawFolderPath, scope)
+      ? rawFolderPath
+      : null;
     if (corpus.length === 0 && folderPath) {
       const articlesFile = path.join(folderPath, 'articles.json');
       if (fs.existsSync(articlesFile)) {
@@ -7546,7 +7803,7 @@ function serverInlineTag(art: any, style: string, idx1: number): string {
   return formatInlineCitation(art, (style || 'apa7') as CitationStyleId, idx1);
 }
 
-app.post('/api/export/notebook-bundle', async (req: Request, res: Response) => {
+app.post('/api/export/notebook-bundle', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
     const {
       project = {},
@@ -7555,6 +7812,13 @@ app.post('/api/export/notebook-bundle', async (req: Request, res: Response) => {
       includePdfs = true,
       formattedReferences = [],
     } = req.body || {};
+
+    const scope = resolveServerWorkspaceScope(req);
+    const resolvedProjectId = project?.id || req.body?.projectId;
+    const rawFolderPath = resolvedProjectId ? findFolderForProjectId(String(resolvedProjectId)) : null;
+    if (rawFolderPath && (scope.type === 'none' || !canAccessProjectFolder(rawFolderPath, scope))) {
+      return res.status(403).json({ error: 'Forbidden: You do not have access to this review folder.' });
+    }
 
     if (!Array.isArray(articles) || articles.length === 0) {
       return res.status(400).json({ error: 'At least one article is required to export a NotebookLM bundle.' });
@@ -7569,7 +7833,9 @@ app.post('/api/export/notebook-bundle', async (req: Request, res: Response) => {
     const zipEntries: Array<{ name: string; data: Buffer }> = [];
     const manifestRows: any[] = [];
     let pdfDownloadedCount = 0;
-    const projectFolderPath = project?.id ? findFolderForProjectId(String(project.id)) : null;
+    const projectFolderPath = rawFolderPath && scope.type !== 'none' && canAccessProjectFolder(rawFolderPath, scope)
+      ? rawFolderPath
+      : null;
     const usedZipNames = new Set<string>();
 
     // Prefer exact original PDFs from local disk vault; fallback to OA remote fetch

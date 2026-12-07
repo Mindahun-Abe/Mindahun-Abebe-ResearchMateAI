@@ -1186,13 +1186,21 @@ interface ProtocolGeographicPolicy {
 }
 
 const GENERIC_GLOBAL_ONLY_REGEX =
-  /^\s*(?:global|globally|worldwide|all\s+countries|all\s+regions|any|any\s+region|international|no\s+geographic\s+restriction|unrestricted)\s*$/i;
+  /^\s*(?:global|globally|worldwide|all\s+countries|all\s+regions|any|any\s+region|international|no\s+geographic\s+restriction|unrestricted|unspecified|not\s+specified|none|n\/a|na|not\s+applicable|unspecified\s+study\s+area|all)\s*$/i;
 
 const GEO_CRITERION_DIMENSION_REGEX =
-  /\b(geo|geography|geographic|geographical|location|region|area|study\s*area|study\s*site|setting|context|country|countries|nation|zonal|zone|woreda|district|watershed|catchment|basin|spatial|place)\b/i;
+  /\b(geo|geography|geographic|geographical|location|region|area|study\s*area|study\s*site|country|countries|nation|zonal|zone|woreda|district|watershed|catchment|basin|spatial|place)\b/i;
 
 const OUTSIDE_CLAUSE_REGEX =
   /\b(?:outside(?:\s+of)?|other\s+than|except(?:\s+for)?|not\s+(?:conducted\s+)?in|excluding\s+(?:studies\s+)?(?:outside|not\s+in)|non[- ])\s*(?:the\s+)?([A-Za-z][A-Za-z\s-]{2,45})/gi;
+
+function extractConcretePlaceNames(text: string): string[] {
+  if (!text?.trim()) return [];
+  const { hierarchy } = extractPlacesFromText(text, false);
+  return flattenHierarchyPlaces(hierarchy).filter(
+    (p) => !/\b(global|worldwide|international|all|unspecified|none)\b/i.test(p)
+  );
+}
 
 function extractExcludedAndImpliedRequiredPlaces(ruleText: string): {
   impliedRequiredText: string[];
@@ -1204,21 +1212,32 @@ function extractExcludedAndImpliedRequiredPlaces(ruleText: string): {
   }
   const impliedRequiredText: string[] = [];
   let remaining = ruleText;
-  let hasOnlyOrOutsideConstraint = /\b(outside|only|exclusively|solely|restricted\s+to|other\s+than|non[- ][a-z]+)\b/i.test(ruleText);
+  let hasOnlyOrOutsideConstraint = false;
 
   for (const match of ruleText.matchAll(OUTSIDE_CLAUSE_REGEX)) {
     const captured = (match[1] || '').trim();
-    if (captured) {
+    if (captured && extractConcretePlaceNames(captured).length > 0) {
       impliedRequiredText.push(captured);
       remaining = remaining.replace(match[0], ' ');
+      hasOnlyOrOutsideConstraint = true;
     }
   }
 
-  // Handle patterns like "non-Ethiopian" -> Ethiopia is implied required
+  // Handle patterns like "non-Ethiopian" -> Ethiopia is implied required (only when concrete place exists)
   const nonDemonymRegex = /\bnon[- ]([A-Z][a-z]{3,25})\b/gi;
   for (const m of ruleText.matchAll(nonDemonymRegex)) {
-    impliedRequiredText.push(m[1]);
-    remaining = remaining.replace(m[0], ' ');
+    if (extractConcretePlaceNames(m[1]).length > 0) {
+      impliedRequiredText.push(m[1]);
+      remaining = remaining.replace(m[0], ' ');
+      hasOnlyOrOutsideConstraint = true;
+    }
+  }
+
+  if (
+    !hasOnlyOrOutsideConstraint &&
+    /\b(only|exclusively|solely|restricted\s+to)\b/i.test(ruleText) &&
+    extractConcretePlaceNames(ruleText).length > 0
+  ) {
     hasOnlyOrOutsideConstraint = true;
   }
 
@@ -1235,11 +1254,20 @@ function getTargetScaleTier(
   effectiveGeoText: string,
   hasSpecificTargets: boolean
 ): GeographicScaleTier | 'any' {
-  if (project.geographicTargetScale && project.geographicTargetScale !== 'any') {
+  if (
+    project.geographicTargetScale &&
+    project.geographicTargetScale !== 'any' &&
+    project.geographicTargetScale !== 'unspecified'
+  ) {
     return project.geographicTargetScale;
   }
   const geoRaw = (effectiveGeoText || '').toLowerCase();
-  if (!hasSpecificTargets && (!geoRaw.trim() || /\b(global|globally|worldwide|all\s+countries|international|no\s+geographic\s+restriction)\b/i.test(geoRaw))) {
+  if (
+    !hasSpecificTargets &&
+    (!geoRaw.trim() ||
+      GENERIC_GLOBAL_ONLY_REGEX.test(geoRaw) ||
+      /\b(global|globally|worldwide|all\s+countries|international|no\s+geographic\s+restriction|unspecified|not\s+specified)\b/i.test(geoRaw))
+  ) {
     return 'global';
   }
   const sensed = getFinestScaleTier(targetHierarchy);
@@ -1259,18 +1287,21 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
 
   const positiveTargetSegments: string[] = [];
   const negativeExclusionSegments: string[] = [];
-  let hasOnlyOrOutsideConstraint = /\b(only|exclusively|solely|restricted\s+to)\b/i.test(rawPrimaryGeo);
+  let hasOnlyOrOutsideConstraint =
+    !isPrimaryPlaceholderGlobal && /\b(only|exclusively|solely|restricted\s+to)\b/i.test(rawPrimaryGeo);
 
   // Check if project.geographicEligibility itself mentions "excluding X"
   if (rawPrimaryGeo && !isPrimaryPlaceholderGlobal) {
     const exclSplit = rawPrimaryGeo.split(/\b(?:excluding|except|not\s+including)\b/i);
-    positiveTargetSegments.push(exclSplit[0].trim());
+    if (exclSplit[0].trim()) {
+      positiveTargetSegments.push(exclSplit[0].trim());
+    }
     if (exclSplit.length > 1) {
       negativeExclusionSegments.push(exclSplit.slice(1).join(' '));
     }
   }
 
-  // Incorporate structured multi-scale dropdown/placeholder selections
+  // Incorporate structured multi-scale dropdown/placeholder selections (ignore Global/Unspecified placeholders)
   const sel = project.geographicSelections;
   if (sel) {
     const selPositive = [
@@ -1279,15 +1310,15 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
       sel.zone,
       sel.region,
       sel.country,
-      sel.continent && !/^global$/i.test(sel.continent.trim()) ? sel.continent : '',
+      sel.continent && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.continent.trim()) ? sel.continent : '',
     ]
       .map((s) => (s || '').trim())
-      .filter(Boolean);
+      .filter((s) => Boolean(s) && !GENERIC_GLOBAL_ONLY_REGEX.test(s));
     if (selPositive.length > 0) {
       positiveTargetSegments.push(...selPositive);
       hasOnlyOrOutsideConstraint = true;
     }
-    if (sel.excludedAreas?.trim()) {
+    if (sel.excludedAreas?.trim() && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.excludedAreas.trim())) {
       negativeExclusionSegments.push(sel.excludedAreas.trim());
       hasOnlyOrOutsideConstraint = true;
     }
@@ -1299,81 +1330,58 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
     hasOnlyOrOutsideConstraint = true;
   }
 
-  // Inspect ALL inclusionCriteria rules for geographic inclusions AND exclusions
+  // Inspect explicit geographic inclusionCriteria rules ONLY (do NOT treat generic or unspecified rows as geo filters)
   for (const crit of project.inclusionCriteria || []) {
     const dim = crit.dimension || '';
     const inc = crit.includeRule || '';
     const exc = crit.excludeRule || '';
-    const isGeoDim = GEO_CRITERION_DIMENSION_REGEX.test(`${dim} ${inc}`);
+    const isGeoDim = GEO_CRITERION_DIMENSION_REGEX.test(`${dim}`);
 
-    // Extract places from includeRule if dimension is geo OR includeRule names explicit countries/curated places
-    if (inc.trim()) {
-      const { hierarchy: incH } = extractPlacesFromText(inc, false);
-      const hasConcretePlace = flattenHierarchyPlaces(incH).some(
-        (p) => !/\b(global|worldwide|international|all)\b/i.test(p)
-      );
-      if (isGeoDim || hasConcretePlace) {
+    if (inc.trim() && !GENERIC_GLOBAL_ONLY_REGEX.test(inc.trim())) {
+      const concreteIncPlaces = extractConcretePlaceNames(inc);
+      if (concreteIncPlaces.length > 0 && (isGeoDim || !isPrimaryPlaceholderGlobal)) {
         positiveTargetSegments.push(inc);
         if (/\b(only|exclusively|solely)\b/i.test(inc)) hasOnlyOrOutsideConstraint = true;
       }
     }
 
-    // Parse excludeRule for "outside <Target>" AND explicitly banned regions (e.g. "China, Brazil, Iran")
-    if (exc.trim()) {
+    if (exc.trim() && !GENERIC_GLOBAL_ONLY_REGEX.test(exc.trim())) {
       const parsedExc = extractExcludedAndImpliedRequiredPlaces(exc);
       if (parsedExc.hasOnlyOrOutsideConstraint) hasOnlyOrOutsideConstraint = true;
       parsedExc.impliedRequiredText.forEach((t) => positiveTargetSegments.push(t));
       parsedExc.explicitlyExcludedText.forEach((t) => {
-        // Only record as excluded geography if it contains actual geographic places
-        const { hierarchy: remH } = extractPlacesFromText(t, false);
-        const concreteExcluded = flattenHierarchyPlaces(remH).filter(
-          (p) => !/\b(global|worldwide|international|all)\b/i.test(p)
-        );
-        if (concreteExcluded.length > 0) {
+        if (extractConcretePlaceNames(t).length > 0) {
           negativeExclusionSegments.push(t);
         }
       });
     }
   }
 
-  // Inspect standardExclusionReasons for geographic rules ("Outside Ethiopia", "Studies in China, Brazil, Iran")
+  // Inspect standardExclusionReasons ONLY when they name concrete geographic places
   for (const reason of project.standardExclusionReasons || []) {
     if (!reason?.trim()) continue;
     const parsedReason = extractExcludedAndImpliedRequiredPlaces(reason);
     if (parsedReason.hasOnlyOrOutsideConstraint) hasOnlyOrOutsideConstraint = true;
     parsedReason.impliedRequiredText.forEach((t) => positiveTargetSegments.push(t));
     parsedReason.explicitlyExcludedText.forEach((t) => {
-      const { hierarchy: remH } = extractPlacesFromText(t, false);
-      if (flattenHierarchyPlaces(remH).some((p) => !/\b(global|worldwide|international|all)\b/i.test(p))) {
+      if (extractConcretePlaceNames(t).length > 0) {
         negativeExclusionSegments.push(t);
       }
     });
   }
 
-  // Inspect framework context / setting / population
-  const contextCandidates = [
-    project.picoc?.context || '',
-    project.frameworkFields?.context || '',
-    project.frameworkFields?.setting || '',
-    project.frameworkFields?.population || '',
-  ].filter(Boolean);
+  // Only inspect Framework context/setting if protocol has NOT explicitly set Global/Unspecified
+  if (!isPrimaryPlaceholderGlobal) {
+    const contextCandidates = [
+      project.picoc?.context || '',
+      project.frameworkFields?.context || '',
+      project.frameworkFields?.setting || '',
+    ].filter((c) => Boolean(c.trim()) && !GENERIC_GLOBAL_ONLY_REGEX.test(c.trim()));
 
-  for (const ctxText of contextCandidates) {
-    const { hierarchy: ctxH } = extractPlacesFromText(ctxText, false);
-    const hasConcreteCtxPlace = flattenHierarchyPlaces(ctxH).some(
-      (p) => !/\b(global|worldwide|international|all)\b/i.test(p)
-    );
-    if (hasConcreteCtxPlace && (isPrimaryPlaceholderGlobal || positiveTargetSegments.length === 0)) {
-      positiveTargetSegments.push(ctxText);
-    }
-  }
-
-  // Fallback to project title/scope if still no concrete places and geographicEligibility is empty/Global
-  if (positiveTargetSegments.length === 0 && isPrimaryPlaceholderGlobal) {
-    const titleScope = `${project.title || ''} ${project.scope || ''}`.trim();
-    const { hierarchy: titleH } = extractPlacesFromText(titleScope, false);
-    if (flattenHierarchyPlaces(titleH).some((p) => !/\b(global|worldwide|international|all)\b/i.test(p))) {
-      positiveTargetSegments.push(titleScope);
+    for (const ctxText of contextCandidates) {
+      if (extractConcretePlaceNames(ctxText).length > 0 && positiveTargetSegments.length === 0) {
+        positiveTargetSegments.push(ctxText);
+      }
     }
   }
 
@@ -1381,18 +1389,18 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
   const { hierarchy: targetH } = extractPlacesFromText(combinedPositiveText, false);
   const { hierarchy: targetWithParentsH } = extractPlacesFromText(combinedPositiveText, true);
 
-  // Extract custom proper-noun target chunks (for local places not in curated dictionary, e.g. "Kersa", "Guder")
+  // Extract custom proper-noun target chunks ONLY from explicit geographic fields with concrete entries
   const explicitTargetSource = [
     !isPrimaryPlaceholderGlobal ? rawPrimaryGeo : '',
-    sel?.watershed || '',
-    sel?.woreda || '',
-    sel?.zone || '',
-    sel?.region || '',
-    sel?.country || '',
-    sel?.continent && !/^global$/i.test(sel.continent.trim()) ? sel.continent : '',
+    sel?.watershed && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.watershed) ? sel.watershed : '',
+    sel?.woreda && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.woreda) ? sel.woreda : '',
+    sel?.zone && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.zone) ? sel.zone : '',
+    sel?.region && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.region) ? sel.region : '',
+    sel?.country && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.country) ? sel.country : '',
+    sel?.continent && !GENERIC_GLOBAL_ONLY_REGEX.test(sel.continent) ? sel.continent : '',
     ...(project.studyAreaBoundary?.placeNames || []).slice(0, 40),
     ...(project.inclusionCriteria || [])
-      .filter((c) => GEO_CRITERION_DIMENSION_REGEX.test(`${c.dimension || ''} ${c.includeRule || ''}`))
+      .filter((c) => GEO_CRITERION_DIMENSION_REGEX.test(`${c.dimension || ''}`) && extractConcretePlaceNames(c.includeRule || '').length > 0)
       .map((c) => c.includeRule || ''),
   ]
     .filter(Boolean)
@@ -1403,6 +1411,7 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
     .split(/[,;/|]+|\band\b|\bor\b/i)
     .map((s) => s.trim())
     .filter((s) => {
+      if (!s || GENERIC_GLOBAL_ONLY_REGEX.test(s)) return false;
       if (!isValidPlaceCandidate(s)) return false;
       const wordCount = s.split(/\s+/).length;
       if (wordCount > 3 && !/\b(watershed|catchment|basin|woreda|wereda|kebele|district|zone|region|province|state|valley|highlands|plateau)\b/i.test(s)) {
@@ -1412,7 +1421,7 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
     });
 
   const rawPositivePlaces = dedupeStrings([...flattenHierarchyPlaces(targetH), ...rawTargetChunks]).filter(
-    (tp) => !/\b(global|worldwide|international|all)\b/i.test(tp)
+    (tp) => !/\b(global|worldwide|international|all|unspecified|none)\b/i.test(tp) && !GENERIC_GLOBAL_ONLY_REGEX.test(tp)
   );
 
   // Parse explicitly excluded places (removing any that accidentally overlap positive targets)
@@ -1420,7 +1429,7 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
   const { hierarchy: excludedH } = extractPlacesFromText(negativeExclusionSegments.join(' ; '), false);
   const excludedPlaces = dedupeStrings(flattenHierarchyPlaces(excludedH)).filter((ep) => {
     const core = normalizePlaceCore(ep);
-    return ep && !/\b(global|worldwide|international|all)\b/i.test(ep) && !positiveCores.has(core);
+    return ep && !/\b(global|worldwide|international|all|unspecified|none)\b/i.test(ep) && !positiveCores.has(core);
   });
 
   const hasSpecificPositivePlaces = rawPositivePlaces.length > 0;
@@ -1428,14 +1437,14 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
   const hasExplicitNonGlobalScale = Boolean(
     project.geographicTargetScale &&
       project.geographicTargetScale !== 'any' &&
-      project.geographicTargetScale !== 'global'
+      project.geographicTargetScale !== 'global' &&
+      project.geographicTargetScale !== 'unspecified'
   );
 
   const isGlobalTarget =
     !hasSpecificPositivePlaces &&
     !hasSpecificExclusions &&
-    !hasExplicitNonGlobalScale &&
-    (isPrimaryPlaceholderGlobal || /\b(global|globally|worldwide|all\s+countries|no\s+geographic\s+restriction)\b/i.test(rawPrimaryGeo));
+    !hasExplicitNonGlobalScale;
 
   const targetScale = getTargetScaleTier(
     project,
@@ -1449,7 +1458,7 @@ function synthesizeProtocolGeographicPolicy(project: ReviewProject): ProtocolGeo
       ? rawPrimaryGeo
       : hasSpecificPositivePlaces
       ? dedupeStrings(flattenHierarchyPlaces(targetH)).slice(0, 4).join(', ') || positiveTargetSegments[0]
-      : rawPrimaryGeo || 'Global';
+      : rawPrimaryGeo || 'Global / Unspecified';
 
   return {
     primaryTargetDisplay,
@@ -1530,52 +1539,43 @@ export function assessGeographicEligibility(
     primaryArticleCountriesRegions.some((ap) => placesMatch(ap, ep))
   );
 
-  if (explicitWrongArea) {
+  if (!isGlobalTarget && detectedScale !== 'unspecified' && explicitWrongArea) {
     verdict = 'out_of_area_mismatch';
-    verdictLabel = 'Out-of-Area Mismatch (Reviewer Flag)';
+    verdictLabel = 'Does Not Fulfill PRISMA Protocol Boundary (Reviewer Flag)';
     isEligible = false;
     isGeographicConfirmed = false;
     confidence = 96;
-    interpretiveSummary = `Excluded for wrong study area. Sensed study location: ${primaryPlaceLabel} (${scaleMeta.shortLabel} tier) vs. protocol target (${primaryTargetDisplay || 'Unspecified'}).`;
-  } else if (matchedExplicitlyExcluded.length > 0 && !targetPlaceList.some((tp) => primaryArticleCountriesRegions.some((ap) => placesMatch(ap, tp)))) {
+    interpretiveSummary = `Does not fulfill PRISMA protocol geographic boundary. Sensed study location: ${primaryPlaceLabel} (${scaleMeta.shortLabel} tier) vs. protocol target (${primaryTargetDisplay || 'Configured boundary'}).`;
+  } else if (!isGlobalTarget && matchedExplicitlyExcluded.length > 0 && !targetPlaceList.some((tp) => primaryArticleCountriesRegions.some((ap) => placesMatch(ap, tp)))) {
     verdict = 'out_of_area_mismatch';
-    verdictLabel = `Excluded Region (${matchedExplicitlyExcluded.join(', ')})`;
+    verdictLabel = `Does Not Fulfill PRISMA Protocol (Excluded Area: ${matchedExplicitlyExcluded.join(', ')})`;
     isEligible = false;
     isGeographicConfirmed = false;
     confidence = 96;
-    interpretiveSummary = `Paper's studied location (${primaryPlaceLabel}) is in explicitly excluded region(s): ${matchedExplicitlyExcluded.join(', ')}, outside eligible target (${primaryTargetDisplay}).`;
+    interpretiveSummary = `Does not fulfill PRISMA protocol geographic boundary: studied location (${primaryPlaceLabel}) is in explicitly excluded region(s): ${matchedExplicitlyExcluded.join(', ')}.`;
   } else if (isGlobalTarget) {
     if (detectedScale === 'unspecified') {
       verdict = 'eligible_global_scope';
-      verdictLabel = 'Eligible (Global Scope · Site Unspecified)';
+      verdictLabel = 'Eligible (No Geographic Restriction / Unspecified)';
       isEligible = true;
       isGeographicConfirmed = true;
-      confidence = 82;
-      interpretiveSummary = `Passes Global protocol scope (${primaryTargetDisplay || 'Global'}), though no specific study locality was named in the screened text.`;
+      confidence = 85;
+      interpretiveSummary = `Protocol has no restrictive geographic boundary (${primaryTargetDisplay || 'Global / Unspecified'}); inclusion is determined strictly by Protocol & Framework Configuration.`;
     } else {
       verdict = 'eligible_global_scope';
-      verdictLabel = `Eligible (Global Scope · ${scaleMeta.shortLabel} Sensed)`;
+      verdictLabel = `Eligible (Global / Unrestricted Scope · ${scaleMeta.shortLabel} Sensed)`;
       isEligible = true;
       isGeographicConfirmed = true;
       confidence = 92;
-      interpretiveSummary = `Compatible with Global scope. Sensed ${scaleMeta.shortLabel}-scale study location: ${primaryPlaceLabel}.`;
+      interpretiveSummary = `Compatible with unrestricted protocol scope. Sensed ${scaleMeta.shortLabel}-scale study location: ${primaryPlaceLabel}.`;
     }
   } else if (detectedScale === 'unspecified') {
-    if (project.geographicTargetScale && project.geographicTargetScale !== 'any') {
-      verdict = 'unspecified_study_area';
-      verdictLabel = `Unspecified Study Area (Needs ${targetScaleMeta.shortLabel} Verification)`;
-      isEligible = true;
-      isGeographicConfirmed = false;
-      confidence = 65;
-      interpretiveSummary = `No global, continental, country, regional, zonal, woreda, or watershed study place detected in paper; verify full text against target "${primaryTargetDisplay || targetScaleMeta.shortLabel}".`;
-    } else {
-      verdict = 'unspecified_study_area';
-      verdictLabel = 'Unspecified Study Area';
-      isEligible = true;
-      isGeographicConfirmed = false;
-      confidence = 68;
-      interpretiveSummary = `No explicit study location sensed in title, abstract, or attached sections; verify full text against protocol geography (${primaryTargetDisplay || 'Configured target'}).`;
-    }
+    verdict = 'unspecified_study_area';
+    verdictLabel = 'Study Location Unspecified (Evaluated by Protocol & Framework)';
+    isEligible = true;
+    isGeographicConfirmed = false;
+    confidence = 75;
+    interpretiveSummary = `Study location is unspecified in screened text; geographic location does not restrict inclusion — evaluated against Protocol & Framework Configuration.`;
   } else {
     // Strict non-global protocol target AND non-empty detected primary study geography in the paper!
     const articleCoreTokens = dedupeStrings(
@@ -1985,8 +1985,8 @@ export function summarizeProjectGeographicOutcomes(
         ? `${subscaleContainedCount} micro-scale studies (Watershed/Woreda/Zonal/Regional) passed via hierarchical parent containment. `
         : '') +
       (outOfAreaCount > 0
-        ? `${outOfAreaCount} record(s) conflict with active target "${policy.primaryTargetDisplay}" and will be excluded under PRISMA Wrong Study Area. `
-        : 'Zero out-of-area conflicts detected against the active geographic protocol. ') +
+        ? `${outOfAreaCount} record(s) conflict with active target "${policy.primaryTargetDisplay}" and do not fulfill PRISMA protocol geographic boundaries. `
+        : 'Zero protocol boundary conflicts detected against the active Protocol & Framework configuration. ') +
       (notableLocalPlaces.length > 0
         ? `Key local sites: ${notableLocalPlaces.join('; ')}.`
         : topCountriesText
@@ -2003,12 +2003,12 @@ export function summarizeProjectGeographicOutcomes(
     }
     if (outOfAreaCount > 0) {
       protocolRecommendations.push(
-        `${outOfAreaCount} study/studies fall outside "${policy.primaryTargetDisplay}" — excluded under PRISMA "Wrong Study Area".`
+        `${outOfAreaCount} study/studies fall outside "${policy.primaryTargetDisplay}" — flagged as "Does Not Fulfill PRISMA Protocol".`
       );
     }
     if (tierCounts.unspecified > 0) {
       protocolRecommendations.push(
-        `${tierCounts.unspecified} record(s) have unspecified study area in screened text — marked uncertain for full-text verification.`
+        `${tierCounts.unspecified} record(s) have unspecified study area in screened text — evaluated strictly against Protocol & Framework Configuration without geographic restriction.`
       );
     }
     if (dominantTier && dominantTier.tier !== 'unspecified') {
@@ -2060,13 +2060,15 @@ export function summarizeProjectGeographicOutcomes(
     contextSegments.join(' | ') ||
     `Geographic Setting: ${policy.primaryTargetDisplay} (supports Global, Continental, Country, Regional, Zonal, Woreda, and Watershed study scales).`;
 
-  const suggestedGeoRuleText = `Include empirical studies conducted within ${
-    policy.primaryTargetDisplay
-  }${
-    project.geographicTargetScale && project.geographicTargetScale !== 'any'
-      ? ` (target scale: ${GEOGRAPHIC_TIER_META_MAP[project.geographicTargetScale].shortLabel} or nested sub-scale)`
-      : ' (including nested Regional, Zonal, Woreda, and Watershed/Catchment localities)'
-  }. Exclude studies conducted outside ${policy.primaryTargetDisplay}.`;
+  const suggestedGeoRuleText = policy.isGlobalTarget
+    ? 'No geographic restriction (Global / Unspecified): evaluate study eligibility strictly by Protocol & Framework Configuration.'
+    : `Include empirical studies conducted within ${policy.primaryTargetDisplay}${
+        project.geographicTargetScale &&
+        project.geographicTargetScale !== 'any' &&
+        project.geographicTargetScale !== 'unspecified'
+          ? ` (target scale: ${GEOGRAPHIC_TIER_META_MAP[project.geographicTargetScale].shortLabel} or nested sub-scale)`
+          : ' (including nested Regional, Zonal, Woreda, and Watershed/Catchment localities)'
+      }. Flag studies outside ${policy.primaryTargetDisplay} as Does Not Fulfill PRISMA Protocol.`;
 
   return {
     totalUnique,

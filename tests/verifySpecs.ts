@@ -21,6 +21,9 @@ import {
 import { Article, PublicationType } from '../src/types';
 
 const BASE_URL = 'http://localhost:3000';
+const TEST_WORKSPACE_HEADERS = {
+  'X-Workspace-Id': `test_ws_specs_${Date.now()}`,
+};
 const BANNED_PLACEHOLDERS = [
   'Author pending sync',
   'Unknown Author',
@@ -559,7 +562,7 @@ async function runSpecBTests() {
     // Create temp project via POST /api/projects
     const createRes = await fetch(`${BASE_URL}/api/projects`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         project: {
           id: tempProjectId,
@@ -591,6 +594,7 @@ async function runSpecBTests() {
         {
           method: 'POST',
           headers: {
+            ...TEST_WORKSPACE_HEADERS,
             'Content-Type': 'application/pdf',
             'X-Original-Filename': encodeURIComponent(origName),
           },
@@ -618,14 +622,15 @@ async function runSpecBTests() {
     );
     const putArtsRes = await fetch(`${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}/articles`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articles: [syncedArt0, ...articles.slice(1)] }),
     });
     assert.strictEqual(putArtsRes.status, 200, 'PUT articles failed');
 
     // Individual GET download of "## Results for Included Studies .pdf"
     const dl0Res = await fetch(
-      `${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}/articles/${encodeURIComponent(articles[0].id)}/pdf`
+      `${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}/articles/${encodeURIComponent(articles[0].id)}/pdf`,
+      { headers: TEST_WORKSPACE_HEADERS }
     );
     assert.strictEqual(dl0Res.status, 200, 'Individual PDF export failed');
     const cdHeader = dl0Res.headers.get('content-disposition') || '';
@@ -640,7 +645,7 @@ async function runSpecBTests() {
     const allIds = articles.map((a) => a.id);
     const sumRes = await fetch(`${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}/pdfs/export-summary`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articleIds: allIds, fetchRemoteIfMissing: false }),
     });
     assert.strictEqual(sumRes.status, 200);
@@ -652,7 +657,7 @@ async function runSpecBTests() {
     // Bulk ZIP export including all 17 (16 valid + 1 missing)
     const zipRes = await fetch(`${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}/pdfs/export-zip`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         articleIds: allIds,
         archiveName: 'spec-b-bulk-check.zip',
@@ -698,7 +703,7 @@ async function runSpecBTests() {
     // Negative test: requesting ONLY missing_binary article -> HTTP 422 explicit error
     const failOnlyRes = await fetch(`${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}/pdfs/export-zip`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...TEST_WORKSPACE_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ articleIds: ['vault-art-missing'], fetchRemoteIfMissing: false }),
     });
     assert.strictEqual(failOnlyRes.status, 422, 'Expected HTTP 422 when 0 PDFs exist to package');
@@ -709,6 +714,7 @@ async function runSpecBTests() {
     // Clean up ONLY the temp review folder created by this test
     await fetch(`${BASE_URL}/api/projects/${encodeURIComponent(tempProjectId)}`, {
       method: 'DELETE',
+      headers: TEST_WORKSPACE_HEADERS,
     }).catch(() => {});
     const remainingFolders = fs.existsSync(dbReviewsRoot) ? fs.readdirSync(dbReviewsRoot) : [];
     assert.ok(

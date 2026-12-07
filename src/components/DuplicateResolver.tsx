@@ -16,6 +16,7 @@ import {
   Filter,
 } from 'lucide-react';
 import { AutoSaveStatusInfo, ModuleWorkbenchControls } from './ModuleWorkbenchControls';
+import { buildStrictDuplicateKey } from '../utils/strictDuplicateMatcher';
 
 interface DuplicateResolverProps {
   project: ReviewProject;
@@ -44,7 +45,7 @@ interface DuplicatePair {
   id: string;
   original: Article;
   duplicate: Article;
-  matchType: 'Exact DOI' | 'Normalized Title Match' | 'Author & Year Similarity';
+  matchType: 'Strict Match (Exact DOI + All Title Words)';
   similarityScore: number;
 }
 
@@ -61,40 +62,26 @@ export const DuplicateResolver: React.FC<DuplicateResolverProps> = ({
 }) => {
   const articles = project.articles || [];
 
-  // Helper for title cleaning
-  const cleanStr = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-
-  // Detect duplicate pairs / clusters
+  // Detect strict duplicate pairs: requires BOTH exact normalized DOI match AND all title words matching
   const duplicatePairs = useMemo(() => {
     const pairs: DuplicatePair[] = [];
-    const seenDois = new Map<string, Article>();
-    const seenTitles = new Map<string, Article>();
+    const seenStrict = new Map<string, Article>();
 
     for (const art of articles) {
-      const doiKey = art.doi ? art.doi.toLowerCase().trim() : null;
-      const titleKey = cleanStr(art.title);
+      const strictKey = buildStrictDuplicateKey(art);
+      if (!strictKey) continue;
 
-      if (doiKey && seenDois.has(doiKey)) {
-        const orig = seenDois.get(doiKey)!;
+      if (seenStrict.has(strictKey)) {
+        const orig = seenStrict.get(strictKey)!;
         pairs.push({
-          id: `dup-doi-${orig.id}-${art.id}`,
+          id: `dup-strict-${orig.id}-${art.id}`,
           original: orig,
           duplicate: art,
-          matchType: 'Exact DOI',
+          matchType: 'Strict Match (Exact DOI + All Title Words)',
           similarityScore: 100,
         });
-      } else if (titleKey.length > 20 && seenTitles.has(titleKey)) {
-        const orig = seenTitles.get(titleKey)!;
-        pairs.push({
-          id: `dup-title-${orig.id}-${art.id}`,
-          original: orig,
-          duplicate: art,
-          matchType: 'Normalized Title Match',
-          similarityScore: 98,
-        });
       } else {
-        if (doiKey) seenDois.set(doiKey, art);
-        if (titleKey.length > 20) seenTitles.set(titleKey, art);
+        seenStrict.set(strictKey, art);
       }
     }
 
@@ -239,7 +226,7 @@ export const DuplicateResolver: React.FC<DuplicateResolverProps> = ({
           </div>
           <h2 className="text-xl font-bold text-white">Duplicate Detection & Resolution Workbench</h2>
           <p className="text-xs text-slate-400">
-            Cross-references normalized DOIs, title fuzzy hashes, and author-year signatures across Scopus, Web of Science, PubMed, and IEEE Xplore.
+            Strictly identifies duplicates ONLY when both normalized DOI AND all normalized title words match across Scopus, Web of Science, PubMed, and IEEE Xplore.
           </p>
         </div>
 
@@ -267,7 +254,7 @@ export const DuplicateResolver: React.FC<DuplicateResolverProps> = ({
           </div>
           <h3 className="text-base font-bold text-white">No Unresolved Duplicates Detected</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Your evidence base is thoroughly deduplicated! All records have unique DOI identifiers and normalized bibliographic titles.
+            Your evidence base has no strict duplicates (no records share both an identical normalized DOI and identical normalized title words).
           </p>
           <div className="pt-2">
             <span className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 text-xs font-mono">

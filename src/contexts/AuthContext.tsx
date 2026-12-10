@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import {
+  GoogleAuthProvider,
   User,
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -11,9 +12,21 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { auth, db, googleAuthProvider, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  auth,
+  createGoogleDriveAuthProvider,
+  db,
+  googleAuthProvider,
+  handleFirestoreError,
+  OperationType,
+} from '../lib/firebase';
 import { PlanPricingSchedule, PricingTenureStage, UserTenureSummary } from '../utils/pricingSchedule';
 import { setActiveWorkspaceAuth } from '../utils/workspaceScope';
+
+// In-memory only Google OAuth access token (never stored in localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveTokenUid: string | null = null;
+let isDriveSigningIn = false;
 
 export interface AccountPlan {
   code: string;
@@ -86,10 +99,13 @@ export interface AccountOverview {
 interface AuthContextValue {
   user: User | null;
   idToken: string | null;
+  driveAccessToken: string | null;
   loading: boolean;
   authError: string;
   accountOverview: AccountOverview | null;
   signInWithGoogle: () => Promise<void>;
+  connectGoogleDrive: (forceConsent?: boolean) => Promise<string | null>;
+  clearDriveAccessToken: () => void;
   signInWithEmail: (email: string, password: string) => Promise<boolean>;
   signUpWithEmail: (email: string, password: string, displayName: string) => Promise<boolean>;
   sendResetPassword: (email: string) => Promise<boolean>;
@@ -103,10 +119,13 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue>({
   user: null,
   idToken: null,
+  driveAccessToken: null,
   loading: true,
   authError: '',
   accountOverview: null,
   signInWithGoogle: async () => {},
+  connectGoogleDrive: async () => null,
+  clearDriveAccessToken: () => {},
   signInWithEmail: async () => false,
   signUpWithEmail: async () => false,
   sendResetPassword: async () => false,
@@ -122,6 +141,7 @@ export const useAuth = () => useContext(AuthContext);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [idToken, setIdToken] = useState<string | null>(null);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(cachedDriveAccessToken);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState('');
   const [accountOverview, setAccountOverview] = useState<AccountOverview | null>(null);
@@ -241,6 +261,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
+        if (cachedDriveTokenUid && cachedDriveTokenUid !== firebaseUser.uid) {
+          cachedDriveAccessToken = null;
+          cachedDriveTokenUid = null;
+          setDriveAccessToken(null);
+        } else if (!cachedDriveAccessToken && !isDriveSigningIn) {
+          setDriveAccessToken(null);
+        }
         try {
           const token = await firebaseUser.getIdToken();
           setActiveWorkspaceAuth({ uid: firebaseUser.uid, token });
@@ -253,6 +280,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUser(firebaseUser);
         }
       } else {
+        cachedDriveAccessToken = null;
+        cachedDriveTokenUid = null;
+        setDriveAccessToken(null);
         setActiveWorkspaceAuth({ uid: null, token: null });
         setUser(null);
         setIdToken(null);
@@ -282,16 +312,60 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signInWithGoogle = async () => {
     setAuthError('');
+    isDriveSigningIn = true;
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
+      const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+      if (oauthCred?.accessToken) {
+        cachedDriveAccessToken = oauthCred.accessToken;
+        cachedDriveTokenUid = cred.user.uid;
+        setDriveAccessToken(oauthCred.accessToken);
+      }
       const token = await cred.user.getIdToken();
       setActiveWorkspaceAuth({ uid: cred.user.uid, token });
       setIdToken(token);
       await fetchAccountOverviewWithToken(token);
     } catch (err: any) {
       setAuthError(mapFirebaseAuthError(err, 'Google Sign-In failed.'));
+    } finally {
+      isDriveSigningIn = false;
     }
   };
+
+  const connectGoogleDrive = async (forceConsent = true): Promise<string | null> => {
+    setAuthError('');
+    isDriveSigningIn = true;
+    try {
+      const provider = createGoogleDriveAuthProvider(forceConsent);
+      const cred = await signInWithPopup(auth, provider);
+      const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+      const accessToken = oauthCred?.accessToken || null;
+      if (!accessToken) {
+        throw new Error('Google Drive permission was not granted. Please complete Google Sign-In and allow Drive access.');
+      }
+      cachedDriveAccessToken = accessToken;
+      cachedDriveTokenUid = cred.user.uid;
+      setDriveAccessToken(accessToken);
+
+      const token = await cred.user.getIdToken();
+      setActiveWorkspaceAuth({ uid: cred.user.uid, token });
+      setUser(cred.user);
+      setIdToken(token);
+      void fetchAccountOverviewWithToken(token);
+      return accessToken;
+    } catch (err: any) {
+      setAuthError(mapFirebaseAuthError(err, 'Google Drive authorization failed.'));
+      return null;
+    } finally {
+      isDriveSigningIn = false;
+    }
+  };
+
+  const clearDriveAccessToken = useCallback(() => {
+    cachedDriveAccessToken = null;
+    cachedDriveTokenUid = null;
+    setDriveAccessToken(null);
+  }, []);
 
   const signInWithEmail = async (email: string, password: string): Promise<boolean> => {
     setAuthError('');
@@ -358,6 +432,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async () => {
     setAuthError('');
+    cachedDriveAccessToken = null;
+    cachedDriveTokenUid = null;
+    setDriveAccessToken(null);
     setActiveWorkspaceAuth({ uid: null, token: null });
     await signOut(auth);
     setIdToken(null);
@@ -384,10 +461,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         user,
         idToken,
+        driveAccessToken,
         loading,
         authError,
         accountOverview,
         signInWithGoogle,
+        connectGoogleDrive,
+        clearDriveAccessToken,
         signInWithEmail,
         signUpWithEmail,
         sendResetPassword,

@@ -33,6 +33,7 @@ import {
   WifiOff,
   RefreshCw,
   HardDriveDownload,
+  HardDrive,
   Check,
   ArchiveRestore,
 } from 'lucide-react';
@@ -89,7 +90,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenAdmin,
 }) => {
   const [backupJustSaved, setBackupJustSaved] = React.useState(false);
-  const { user, accountOverview, signInWithGoogle } = useAuth();
+  const { user, accountOverview, driveAccessToken, signInWithGoogle } = useAuth();
   const isAdmin = accountOverview?.user.role === 'admin';
   const currentProject = projects.find((p) => p.id === currentProjectId) || projects[0];
   const activeFramework = getFrameworkDefinition(currentProject?.frameworkType);
@@ -107,6 +108,13 @@ export const Navbar: React.FC<NavbarProps> = ({
       icon: FolderOpen,
       badge: projects.length,
       badgeColor: 'bg-teal-500/20 text-teal-300 border border-teal-500/30',
+    },
+    {
+      id: 'google_drive',
+      label: 'Google Drive',
+      icon: HardDrive,
+      badge: driveAccessToken ? 'Connected' : undefined,
+      badgeColor: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30',
     },
     {
       id: 'interesting',

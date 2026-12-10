@@ -7,9 +7,11 @@ import { GoogleMapsExplorerPanel } from './GoogleMapsExplorerPanel';
 import { VisualMediaStudioPanel } from './VisualMediaStudioPanel';
 import { ThreeDWorkbenchPanel } from './ThreeDWorkbenchPanel';
 import { ResearchGamePanel } from './ResearchGamePanel';
+import { GoogleDriveWorkspacePanel } from '../GoogleDriveWorkspacePanel';
 import {
   X,
   Cloud,
+  HardDrive,
   MessageSquare,
   Mic,
   MapPin,
@@ -24,10 +26,16 @@ interface ResearchSuiteModalProps {
   onClose: () => void;
   project: ReviewProject;
   initialTab?: SuiteTabId;
+  onImportFilesToProject?: (
+    files: File[],
+    options?: { autoScreen?: boolean }
+  ) => Promise<{ addedCount: number }>;
+  onRestoreProjectBackup?: (restoredProject: ReviewProject) => void;
 }
 
 export type SuiteTabId =
   | 'cloud'
+  | 'google_drive'
   | 'gemini_chat_search'
   | 'audio_voice'
   | 'maps'
@@ -37,6 +45,7 @@ export type SuiteTabId =
 
 const SUITE_TABS: { id: SuiteTabId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'cloud', label: 'Cloud & Account', icon: Cloud },
+  { id: 'google_drive', label: 'Google Drive', icon: HardDrive },
   { id: 'gemini_chat_search', label: 'Gemini Chat & Search', icon: MessageSquare },
   { id: 'audio_voice', label: 'Audio & Live Voice', icon: Mic },
   { id: 'maps', label: 'Maps & Places', icon: MapPin },
@@ -50,6 +59,8 @@ export const ResearchSuiteModal: React.FC<ResearchSuiteModalProps> = ({
   onClose,
   project,
   initialTab = 'cloud',
+  onImportFilesToProject,
+  onRestoreProjectBackup,
 }) => {
   const [activeTab, setActiveTab] = useState<SuiteTabId>(initialTab);
 
@@ -116,6 +127,13 @@ export const ResearchSuiteModal: React.FC<ResearchSuiteModalProps> = ({
         {/* Active Tool Panel */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5">
           {activeTab === 'cloud' && <CloudSyncPanel project={project} />}
+          {activeTab === 'google_drive' && (
+            <GoogleDriveWorkspacePanel
+              project={project}
+              onImportFilesToProject={onImportFilesToProject}
+              onRestoreProjectBackup={onRestoreProjectBackup}
+            />
+          )}
           {activeTab === 'gemini_chat_search' && <GeminiSuiteChatPanel project={project} />}
           {activeTab === 'audio_voice' && <AudioVoiceStudioPanel />}
           {activeTab === 'maps' && <GoogleMapsExplorerPanel />}

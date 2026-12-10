@@ -29,6 +29,7 @@ import { CrossrefLookupModal } from './components/CrossrefLookupModal';
 import { AddArticleModal } from './components/AddArticleModal';
 import { CreateReviewModal } from './components/CreateReviewModal';
 import { SavedReviewFolders } from './components/SavedReviewFolders';
+import { GoogleDriveWorkspacePanel } from './components/GoogleDriveWorkspacePanel';
 import { ResearchSuiteModal } from './components/suite/ResearchSuiteModal';
 import { LandingWebsite } from './components/commercial/LandingWebsite';
 import { AccountBillingPortal } from './components/commercial/AccountBillingPortal';
@@ -132,6 +133,22 @@ export default function App() {
       deviceMode,
     });
   }, [authLoading, activeScopeKey, currentProjectId, currentTab, selectedArticleId, deviceMode]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
+    let canonicalLink = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    if (!canonicalLink) {
+      canonicalLink = document.createElement('link');
+      canonicalLink.rel = 'canonical';
+      document.head.appendChild(canonicalLink);
+    }
+    canonicalLink.href = canonicalUrl;
+    const ogUrlMeta = document.querySelector('meta[property="og:url"]') as HTMLMetaElement | null;
+    if (ogUrlMeta) {
+      ogUrlMeta.content = canonicalUrl;
+    }
+  }, [surfaceView, currentTab]);
 
   // Modal states
   const [isCrossrefOpen, setIsCrossrefOpen] = useState<boolean>(false);
@@ -1589,7 +1606,7 @@ export default function App() {
   // Direct data file importer used inside Fast Batch Screener, Dashboard, and Core SLR Modules
   const handleDirectAddDataFiles = async (
     targetProjectId: string,
-    files: FileList,
+    files: FileList | File[],
     options?: { autoScreen?: boolean; rescanQuery?: string; moduleId?: WorkbenchModuleId }
   ): Promise<{ addedCount: number }> => {
     const targetProj = projectsRef.current.find((p) => p.id === targetProjectId);
@@ -1972,44 +1989,60 @@ export default function App() {
         /* Main Workspace: Empty Database State, Wide Desktop, or Simulated Android Mobile */
         <main className="flex-1 flex flex-col">
         {!isolatedCurrentProject ? (
-          <div className="flex-1 flex items-center justify-center p-6">
-            <div className="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center space-y-4 shadow-xl">
-              <h2 className="text-xl font-bold text-white">
-                {isLoadingProjects
-                  ? 'Loading Partitioned Databases...'
-                  : loadError
-                  ? 'Database Connection Interrupted'
-                  : 'No Saved Review Folders Yet'}
-              </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                {isLoadingProjects
-                  ? 'Reading isolated review partitions from disk...'
-                  : loadError
-                  ? `${loadError} Your existing review folders on disk were NOT cleared.`
-                  : 'Create a new partitioned Review Folder using clean manual placeholders — each new review gets its own separate database folder (articles.json) and existing folders are never auto-cleared.'}
-              </p>
-              {!isLoadingProjects && (
-                <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
-                  {loadError && (
+          currentTab === 'google_drive' ? (
+            <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 flex-1">
+              <GoogleDriveWorkspacePanel
+                onRestoreProjectBackup={handleRestoreProject}
+                onCreateNewReview={() => setIsCreateReviewOpen(true)}
+              />
+            </div>
+          ) : (
+            <div className="flex-1 flex items-center justify-center p-6">
+              <div className="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center space-y-4 shadow-xl">
+                <h2 className="text-xl font-bold text-white">
+                  {isLoadingProjects
+                    ? 'Loading Partitioned Databases...'
+                    : loadError
+                    ? 'Database Connection Interrupted'
+                    : 'No Saved Review Folders Yet'}
+                </h2>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {isLoadingProjects
+                    ? 'Reading isolated review partitions from disk...'
+                    : loadError
+                    ? `${loadError} Your existing review folders on disk were NOT cleared.`
+                    : 'Create a new partitioned Review Folder using clean manual placeholders — each new review gets its own separate database folder (articles.json) and existing folders are never auto-cleared.'}
+                </p>
+                {!isLoadingProjects && (
+                  <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+                    {loadError && (
+                      <button
+                        type="button"
+                        onClick={reloadProjectsFromDisk}
+                        className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition cursor-pointer"
+                      >
+                        Retry Loading Saved Folders
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={reloadProjectsFromDisk}
+                      onClick={() => setIsCreateReviewOpen(true)}
+                      className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 text-white text-xs font-bold shadow-md transition cursor-pointer"
+                    >
+                      + Create New Review Partition
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentTab('google_drive')}
                       className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition cursor-pointer"
                     >
-                      Retry Loading Saved Folders
+                      Open Google Drive
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setIsCreateReviewOpen(true)}
-                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 text-white text-xs font-bold shadow-md transition cursor-pointer"
-                  >
-                    + Create New Review Partition
-                  </button>
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
+          )
         ) : deviceMode === 'mobile' ? (
           <div className="flex-1 flex items-center justify-center p-2 sm:p-6 bg-slate-950/80">
             {/* Android Mobile Frame */}
@@ -2495,6 +2528,16 @@ export default function App() {
                         handleDeleteQaRescanEntry(isolatedCurrentProject.id, modId, recId)
                       }
                       onOpenBulkImporter={() => handleOpenAddModal('bulk_local')}
+                    />
+                  )}
+                  {currentTab === 'google_drive' && (
+                    <GoogleDriveWorkspacePanel
+                      project={isolatedCurrentProject}
+                      onImportFilesToProject={(files, opts) =>
+                        handleDirectAddDataFiles(isolatedCurrentProject.id, files, opts)
+                      }
+                      onRestoreProjectBackup={handleRestoreProject}
+                      onCreateNewReview={() => setIsCreateReviewOpen(true)}
                     />
                   )}
                 </div>
@@ -3003,6 +3046,17 @@ export default function App() {
                   onOpenBulkImporter={() => handleOpenAddModal('bulk_local')}
                 />
               )}
+
+              {currentTab === 'google_drive' && (
+                <GoogleDriveWorkspacePanel
+                  project={isolatedCurrentProject}
+                  onImportFilesToProject={(files, opts) =>
+                    handleDirectAddDataFiles(isolatedCurrentProject.id, files, opts)
+                  }
+                  onRestoreProjectBackup={handleRestoreProject}
+                  onCreateNewReview={() => setIsCreateReviewOpen(true)}
+                />
+              )}
             </div>
           </div>
         )}
@@ -3063,6 +3117,10 @@ export default function App() {
           onClose={() => setIsResearchSuiteOpen(false)}
           project={isolatedCurrentProject}
           initialTab={suiteInitialTab}
+          onImportFilesToProject={(files, opts) =>
+            handleDirectAddDataFiles(isolatedCurrentProject.id, files, opts)
+          }
+          onRestoreProjectBackup={handleRestoreProject}
         />
       )}
       {isolatedCurrentProject && surfaceView === 'workbench' && (
